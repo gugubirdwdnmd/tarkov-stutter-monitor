@@ -674,6 +674,8 @@ sealed class Session : IDisposable
             "单帧记录数  " + frameOutput.Count, "帧写盘队列溢出丢弃数  " + frameOutput.Dropped,
             "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
             "NVIDIA GPU  " + (gpuReading == null ? "" : gpuReading.Name + " · 驱动 " + gpuReading.Driver),
+            gpu == null ? "" : "NVIDIA 设备列表  " + gpu.Inventory,
+            gpu == null ? "" : "NVIDIA 实际采集索引  " + gpu.UsedIndex,
             gpu == null ? "" : "GPU 采集  " + gpu.Diagnostic,
             "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe",
             "采样程序 PID  " + Process.GetCurrentProcess().Id + " / PresentMon " + presentPid + " / NVIDIA CLI " + (gpu == null ? 0 : gpu.Pid),

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Management;
 using System.Threading;
+using System.Threading.Tasks;
 
 sealed class CpuTemperatures : IDisposable
 {
@@ -214,12 +215,16 @@ sealed class NvidiaCapture : IDisposable
     private const int ReadingGapTimeoutSeconds = 8;
     private const int InitialTimeoutsBeforeFallback = 2;
     private const int InitialFailureLimit = 6;
+    private const int SelectedIndex = 0;
+    private const int InventoryTimeoutMs = 12000;
+    private const string InventoryArguments = "--query-gpu=index,name,pci.bus_id --format=csv,noheader,nounits";
     private const string ExtendedFields = "name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total"
         + ",temperature.gpu,temperature.memory,clocks.gr,clocks.mem,power.draw,power.limit,pstate"
         + ",clocks_event_reasons.active,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.sw_power_cap,fan.speed";
     private const string BasicFields = "name,driver_version,utilization.gpu,memory.used,memory.total,temperature.gpu,clocks.gr,power.draw";
     private readonly ManualResetEvent stop = new ManualResetEvent(false);
     private readonly Thread worker;
+    private readonly Task<string> inventory;
     private volatile GpuReading last;
     private volatile string status = "GPU 采集初始化";
     private volatile string extendedError, basicError;
@@ -228,6 +233,18 @@ sealed class NvidiaCapture : IDisposable
     public GpuReading Last { get { return last; } }
     public string Status { get { return status; } }
     public int Pid { get { return Volatile.Read(ref pid); } }
+    public string Inventory
+    {
+        get { return inventory == null ? "未找到 nvidia-smi" : inventory.IsCompleted ? inventory.Result : "枚举中"; }
+    }
+    public string UsedIndex
+    {
+        get
+        {
+            string index = SelectedIndex.ToString(CultureInfo.InvariantCulture);
+            return last == null ? "未取得读数（请求索引 " + index + "）" : index;
+        }
+    }
     public string Diagnostic
     {
         get
@@ -249,6 +266,7 @@ sealed class NvidiaCapture : IDisposable
         }
         worker = new Thread(() => Run(path)) { IsBackground = true, Name = "NVIDIA telemetry" };
         worker.Start();
+        inventory = Task.Run(() => ReadInventory(stop, accept => Feed.Start(path, InventoryArguments, accept), InventoryTimeoutMs));
     }
 
     private void Run(string path)
@@ -339,7 +357,7 @@ sealed class NvidiaCapture : IDisposable
         error = null;
         try
         {
-            using (Feed feed = Feed.Start(path, "-i 0 --query-gpu=" + (basic ? BasicFields : ExtendedFields)
+            using (Feed feed = Feed.Start(path, "-i " + SelectedIndex.ToString(CultureInfo.InvariantCulture) + " --query-gpu=" + (basic ? BasicFields : ExtendedFields)
                 + " --format=csv,noheader,nounits -l 1", line => AcceptReading(line, basic)))
             {
                 Volatile.Write(ref pid, feed.Process.Id);
@@ -386,6 +404,71 @@ sealed class NvidiaCapture : IDisposable
     {
         stop.Set();
         if (worker != null) worker.Join();
+        if (inventory != null) inventory.GetAwaiter().GetResult();
         stop.Dispose();
+    }
+
+    private static string ReadInventory(WaitHandle stopSignal, Func<Action<string>, Feed> start, int timeoutMs)
+    {
+        var devices = new System.Collections.Generic.SortedDictionary<int, string>();
+        var clock = Stopwatch.StartNew();
+        string result = "成功";
+        try
+        {
+            using (Feed feed = start(line => {
+                int index;
+                string item;
+                if (TryReadDevice(line, out index, out item))
+                    lock (devices) devices[index] = item;
+            }))
+            {
+                while (!feed.Process.HasExited)
+                {
+                    long remaining = timeoutMs - clock.ElapsedMilliseconds;
+                    if (remaining <= 0) { result = "超时"; break; }
+                    if (stopSignal.WaitOne((int)Math.Min(remaining, 100))) { result = "录制已停止"; break; }
+                }
+                if (result == "成功" && feed.Process.ExitCode != 0)
+                    result = "nvidia-smi 退出码 " + feed.Process.ExitCode;
+            }
+        }
+        catch (Exception error) { result = error.GetType().Name; }
+        lock (devices)
+        {
+            if (devices.Count == 0) return result == "成功" ? "未返回设备" : result;
+            string lines = string.Join(" | ", devices.Values);
+            return result == "成功" ? lines : result + "（部分结果）：" + lines;
+        }
+    }
+
+    private static bool TryReadDevice(string line, out int index, out string item)
+    {
+        index = -1;
+        item = null;
+        int first = line.IndexOf(','), last = line.LastIndexOf(',');
+        if (first <= 0 || last <= first || !int.TryParse(line.Substring(0, first).Trim(), NumberStyles.None,
+            CultureInfo.InvariantCulture, out index) || index < 0) return false;
+        string name = line.Substring(first + 1, last - first - 1).Trim();
+        string bus = line.Substring(last + 1).Trim();
+        if (name.Length == 0 || bus.Length == 0) return false;
+        if (name.Length >= 2 && name[0] == '"' && name[name.Length - 1] == '"')
+            name = name.Substring(1, name.Length - 2).Replace("\"\"", "\"");
+        item = "索引 " + index.ToString(CultureInfo.InvariantCulture) + " · " + name + " · PCI " + bus;
+        return true;
+    }
+
+    internal static void TestInventory(string testExecutable)
+    {
+        int index;
+        string item;
+        if (!TryReadDevice("2, \"Example, GPU\", 00000000:03:00.0", out index, out item) || index != 2
+            || item != "索引 2 · Example, GPU · PCI 00000000:03:00.0"
+            || TryReadDevice("unsupported option", out index, out item))
+            throw new InvalidOperationException("NVIDIA inventory row parsing failed");
+        using (var stopSignal = new ManualResetEvent(false))
+        {
+            string result = ReadInventory(stopSignal, accept => Feed.Start(testExecutable, "--self-test-job-child", accept), 150);
+            if (result != "超时") throw new InvalidOperationException("NVIDIA one-shot inventory did not time out");
+        }
     }
 }
