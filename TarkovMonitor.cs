@@ -172,6 +172,7 @@ sealed class MonitorWindow : Form
     private string latest;
     private bool hotkey;
     private bool saving, closeWhenSaved;
+    private Task exportTask;
     private int visibleAutoMarks;
 
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
@@ -292,7 +293,7 @@ sealed class MonitorWindow : Form
         };
         if (!testMode) Shown += (sender, args) => { Tick(); timer.Start(); };
         FormClosing += (sender, args) => {
-            if (session == null && !saving) return;
+            if (session == null && !saving && exportTask == null) return;
             args.Cancel = true;
             closeWhenSaved = true;
             if (session != null) Stop();
@@ -323,7 +324,7 @@ sealed class MonitorWindow : Form
 
     private void Start(int pid)
     {
-        if (saving || session != null) return;
+        if (saving || exportTask != null || session != null) return;
         try
         {
             session = new Session(reportRoot, gameName);
@@ -342,7 +343,7 @@ sealed class MonitorWindow : Form
 
     private void Tick()
     {
-        if (saving) return;
+        if (saving || exportTask != null) return;
         int pid = findGame();
         if (session == null)
         {
@@ -481,17 +482,44 @@ sealed class MonitorWindow : Form
 
     private void Export()
     {
-        if (latest == null || session != null) return;
+        if (latest == null || session != null || saving || exportTask != null) return;
+        string source = latest;
         using (var dialog = new SaveFileDialog { Filter = "ZIP 报告 (*.zip)|*.zip",
-            FileName = ReportName(latest) })
+            FileName = ReportName(source) })
         {
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
-            try
+            if (dialog.ShowDialog(this) == DialogResult.OK && session == null && !saving)
+                ExportArchive(source, dialog.FileName);
+        }
+    }
+
+    private async void ExportArchive(string source, string destination)
+    {
+        start.Enabled = export.Enabled = elevate.Enabled = false;
+        footer.Text = "正在导出报告…";
+        try
+        {
+            exportTask = Task.Run(() => Archive(source, destination));
+            await exportTask;
+            if (!IsDisposed) footer.Text = "已导出，发出 ZIP 即可分享记录。";
+        }
+        catch (Exception error)
+        {
+            if (!IsDisposed)
             {
-                Archive(latest, dialog.FileName);
-                footer.Text = "已导出，发出 ZIP 即可分享记录。";
+                footer.Text = "导出报告失败。";
+                ShowProblem(error);
             }
-            catch (Exception error) { ShowProblem(error); }
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                start.Enabled = true;
+                export.Enabled = latest != null;
+                elevate.Enabled = !admin;
+            }
+            exportTask = null;
+            if (!IsDisposed && closeWhenSaved) Close();
         }
     }
 
@@ -615,6 +643,28 @@ sealed class MonitorWindow : Form
                 window.DrawToBitmap(bitmap, new Rectangle(0, 0, window.Width, window.Height));
                 bitmap.Save(Path.Combine(folder, "window.png"));
             }
+            window.latest = reportFolder;
+            string exportPath = Path.Combine(folder, "manual-export.zip");
+            var previousContext = System.Threading.SynchronizationContext.Current;
+            using (var context = new WindowsFormsSynchronizationContext())
+            {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(context);
+                try
+                {
+                    window.ExportArchive(reportFolder, exportPath);
+                    if (window.exportTask == null || window.start.Enabled || window.export.Enabled)
+                        throw new InvalidOperationException("Export did not disable recording and export controls");
+                    var exportWait = Stopwatch.StartNew();
+                    while (window.exportTask != null && exportWait.ElapsedMilliseconds < 10000)
+                    {
+                        Application.DoEvents();
+                        System.Threading.Thread.Sleep(20);
+                    }
+                    if (window.exportTask != null || !window.start.Enabled || !window.export.Enabled || !File.Exists(exportPath))
+                        throw new InvalidOperationException("Async export did not restore controls or produce a ZIP");
+                }
+                finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext); }
+            }
             window.Tick();
             if (window.session != null) throw new InvalidOperationException("Started without the game");
             probe = 42;
@@ -633,7 +683,7 @@ sealed class MonitorWindow : Form
             if (!window.IsDisposed || Directory.GetFiles(automationFolder, "*.zip").Length != 1)
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
-        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nPID " + live.GamePid
+        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export: PASS\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
