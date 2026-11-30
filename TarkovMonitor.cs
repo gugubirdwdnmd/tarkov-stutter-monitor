@@ -172,7 +172,8 @@ sealed class MonitorWindow : Form
     private string latest;
     private bool hotkey;
     private bool saving, closeWhenSaved;
-    private Task exportTask;
+    private bool closingForSystem;
+    private Task saveTask, exportTask;
     private int visibleAutoMarks;
 
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
@@ -292,12 +293,7 @@ sealed class MonitorWindow : Form
             Bounds = new Rectangle(area.X + (area.Width - size.Width) / 2, area.Y + (area.Height - size.Height) / 2, size.Width, size.Height);
         };
         if (!testMode) Shown += (sender, args) => { Tick(); timer.Start(); };
-        FormClosing += (sender, args) => {
-            if (session == null && !saving && exportTask == null) return;
-            args.Cancel = true;
-            closeWhenSaved = true;
-            if (session != null) Stop();
-        };
+        FormClosing += HandleClosing;
         FormClosed += (sender, args) => timer.Dispose();
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -440,9 +436,32 @@ sealed class MonitorWindow : Form
         catch (Exception error) { Stop(); ShowProblem(error); }
     }
 
-    private async void Stop()
+    private void HandleClosing(object sender, FormClosingEventArgs args)
     {
-        if (saving || session == null) return;
+        if (IsSystemClose(args.CloseReason))
+        {
+            closingForSystem = true;
+            WaitForShutdownSave(BeginSave() ?? exportTask, 3000);
+            return;
+        }
+        if (session == null && !saving && exportTask == null) return;
+        args.Cancel = true;
+        closeWhenSaved = true;
+        if (session != null) Stop();
+    }
+
+    private static bool IsSystemClose(CloseReason reason)
+    { return reason == CloseReason.WindowsShutDown || reason == CloseReason.TaskManagerClosing; }
+
+    private static bool WaitForShutdownSave(Task task, int timeoutMs)
+    {
+        try { return task == null || task.Wait(timeoutMs); }
+        catch (AggregateException) { return false; }
+    }
+
+    private Task BeginSave()
+    {
+        if (session == null) return saveTask;
         saving = true;
         if (hotkey) UnregisterHotKey(Handle, 1);
         hotkey = false;
@@ -451,28 +470,41 @@ sealed class MonitorWindow : Form
         start.Enabled = mark.Enabled = false;
         state.Text = "正在停止采集并保存报告…";
         gpuState.Text = "";
+        saveTask = Task.Run(() => {
+            ended.Dispose();
+            Archive(ended.Folder, Path.Combine(reportRoot, ReportName(ended.Folder)));
+        });
+        return saveTask;
+    }
+
+    private async void Stop()
+    {
+        if (saving || session == null) return;
         try
         {
-            await Task.Run(() => {
-                ended.Dispose();
-                Archive(ended.Folder, Path.Combine(reportRoot, ReportName(ended.Folder)));
-            });
+            await BeginSave();
+            if (closingForSystem || IsDisposed) return;
             state.Text = "已保存报告 ZIP";
             footer.Text = "自动报告和原始记录可在「报告文件夹」找到。";
         }
         catch (Exception error)
         {
+            if (closingForSystem || IsDisposed) return;
             closeWhenSaved = false;
             state.Text = "报告保存遇到问题";
             ShowProblem(error);
         }
         finally
         {
+            saveTask = null;
             saving = false;
-            start.Enabled = true;
-            start.Text = "开始录制";
-            elevate.Enabled = !admin;
-            export.Enabled = latest != null;
+            if (!closingForSystem && !IsDisposed)
+            {
+                start.Enabled = true;
+                start.Text = "开始录制";
+                elevate.Enabled = !admin;
+                export.Enabled = latest != null;
+            }
         }
         if (closeWhenSaved) Close();
     }
@@ -500,11 +532,11 @@ sealed class MonitorWindow : Form
         {
             exportTask = Task.Run(() => Archive(source, destination));
             await exportTask;
-            if (!IsDisposed) footer.Text = "已导出，发出 ZIP 即可分享记录。";
+            if (!closingForSystem && !IsDisposed) footer.Text = "已导出，发出 ZIP 即可分享记录。";
         }
         catch (Exception error)
         {
-            if (!IsDisposed)
+            if (!closingForSystem && !IsDisposed)
             {
                 footer.Text = "导出报告失败。";
                 ShowProblem(error);
@@ -512,14 +544,14 @@ sealed class MonitorWindow : Form
         }
         finally
         {
-            if (!IsDisposed)
+            if (!closingForSystem && !IsDisposed)
             {
                 start.Enabled = true;
                 export.Enabled = latest != null;
                 elevate.Enabled = !admin;
             }
             exportTask = null;
-            if (!IsDisposed && closeWhenSaved) Close();
+            if (!closingForSystem && !IsDisposed && closeWhenSaved) Close();
         }
     }
 
@@ -541,6 +573,15 @@ sealed class MonitorWindow : Form
     public static void Test(string folder)
     {
         Directory.CreateDirectory(folder);
+        if (!IsSystemClose(CloseReason.WindowsShutDown) || !IsSystemClose(CloseReason.TaskManagerClosing)
+            || IsSystemClose(CloseReason.UserClosing) || IsSystemClose(CloseReason.ApplicationExitCall))
+            throw new InvalidOperationException("Shutdown close reasons failed");
+        var unfinishedSave = new TaskCompletionSource<bool>();
+        if (WaitForShutdownSave(unfinishedSave.Task, 30))
+            throw new InvalidOperationException("Shutdown did not time out on unfinished save");
+        unfinishedSave.SetResult(true);
+        if (!WaitForShutdownSave(unfinishedSave.Task, 30))
+            throw new InvalidOperationException("Shutdown did not recognize completed save");
         var detection = new GameWatch();
         if (detection.ShouldStart(0) || !detection.ShouldStart(42)) throw new InvalidOperationException("Game launch detection");
         detection.Begin(42);
@@ -683,7 +724,7 @@ sealed class MonitorWindow : Form
             if (!window.IsDisposed || Directory.GetFiles(automationFolder, "*.zip").Length != 1)
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
-        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export: PASS\nPID " + live.GamePid
+        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export and shutdown wait: PASS\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
