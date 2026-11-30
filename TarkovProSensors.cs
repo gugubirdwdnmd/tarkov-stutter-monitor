@@ -209,8 +209,10 @@ sealed class GpuReading
 sealed class NvidiaCapture : IDisposable
 {
     private enum AttemptEnd { Stopped, Exited, TimedOut, Failed }
+    private enum RetryAction { Retry, UseBasic }
     private const int FirstReadingTimeoutSeconds = 18;
     private const int ReadingGapTimeoutSeconds = 8;
+    private const int InitialTimeoutsBeforeFallback = 2;
     private const string ExtendedFields = "name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total"
         + ",temperature.gpu,temperature.memory,clocks.gr,clocks.mem,power.draw,power.limit,pstate"
         + ",clocks_event_reasons.active,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.sw_power_cap,fan.speed";
@@ -244,28 +246,24 @@ sealed class NvidiaCapture : IDisposable
 
     private void Run(string path)
     {
-        bool basic = false;
-        bool extendedHasReadings = false;
+        var policy = new RetryPolicy();
         int retryMs = 1000;
         while (!stop.WaitOne(0))
         {
             GpuReading before = last;
+            bool basic = policy.Basic;
             string error;
             AttemptEnd end = Collect(path, basic, out error);
             if (end == AttemptEnd.Stopped || stop.WaitOne(0)) return;
             bool received = !ReferenceEquals(last, before);
             if (basic) basicError = error;
-            else
+            else extendedError = error;
+            RetryAction action = policy.AfterAttempt(end, received);
+            if (action == RetryAction.UseBasic)
             {
-                extendedError = error;
-                extendedHasReadings |= received;
-                if (!extendedHasReadings && end == AttemptEnd.Exited)
-                {
-                    basic = true;
-                    status = "GPU 切换基础模式";
-                    retryMs = 1000;
-                    continue;
-                }
+                status = "GPU 切换基础模式";
+                retryMs = 1000;
+                continue;
             }
 
             status = received || end == AttemptEnd.TimedOut ? "GPU 正在重试" : "GPU 采集不可用";
@@ -273,6 +271,46 @@ sealed class NvidiaCapture : IDisposable
             if (stop.WaitOne(retryMs)) return;
             retryMs = Math.Min(retryMs * 2, 10000);
         }
+    }
+
+    private sealed class RetryPolicy
+    {
+        private bool hasReadings;
+        private int consecutiveInitialTimeouts;
+        public bool Basic { get; private set; }
+
+        public RetryAction AfterAttempt(AttemptEnd end, bool received)
+        {
+            hasReadings |= received;
+            if (hasReadings) return RetryAction.Retry;
+            if (Basic) return RetryAction.Retry;
+
+            consecutiveInitialTimeouts = end == AttemptEnd.TimedOut ? consecutiveInitialTimeouts + 1 : 0;
+            if (end != AttemptEnd.Exited && consecutiveInitialTimeouts < InitialTimeoutsBeforeFallback)
+                return RetryAction.Retry;
+            Basic = true;
+            return RetryAction.UseBasic;
+        }
+    }
+
+    internal static void TestRetryPolicy()
+    {
+        var cold = new RetryPolicy();
+        if (cold.AfterAttempt(AttemptEnd.TimedOut, false) != RetryAction.Retry
+            || cold.AfterAttempt(AttemptEnd.TimedOut, false) != RetryAction.UseBasic || !cold.Basic)
+            throw new InvalidOperationException("NVIDIA cold timeouts did not select basic mode");
+        var warm = new RetryPolicy();
+        warm.AfterAttempt(AttemptEnd.TimedOut, true);
+        for (int i = 0; i < 7; i++)
+            if (warm.AfterAttempt(AttemptEnd.Exited, false) != RetryAction.Retry || warm.Basic)
+                throw new InvalidOperationException("NVIDIA proven mode must keep retrying without fallback");
+
+        var intermittent = new RetryPolicy();
+        intermittent.AfterAttempt(AttemptEnd.TimedOut, false);
+        intermittent.AfterAttempt(AttemptEnd.Failed, false);
+        if (intermittent.AfterAttempt(AttemptEnd.TimedOut, false) != RetryAction.Retry
+            || intermittent.AfterAttempt(AttemptEnd.Exited, false) != RetryAction.UseBasic)
+            throw new InvalidOperationException("NVIDIA timeout streak or early exit detection failed");
     }
 
     private AttemptEnd Collect(string path, bool basic, out string error)
