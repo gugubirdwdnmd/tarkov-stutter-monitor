@@ -8,6 +8,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 sealed class Metrics : IDisposable
@@ -269,6 +270,74 @@ sealed class Feed : IDisposable
     }
 }
 
+sealed class FrameOutput
+{
+    private readonly object gate = new object();
+    private List<string> queued = new List<string>();
+    private List<string> writing = new List<string>();
+    public long Count { get; private set; }
+
+    public void Add(string line)
+    {
+        lock (gate) queued.Add(line);
+    }
+
+    // Tick and Dispose are successive owners of the writer. Producers only append to queued.
+    public void Flush(TextWriter writer)
+    {
+        lock (gate)
+        {
+            List<string> batch = queued;
+            queued = writing;
+            writing = batch;
+        }
+        try
+        {
+            foreach (string line in writing)
+            {
+                writer.WriteLine(line);
+                Count++;
+            }
+            writer.Flush();
+        }
+        finally { writing.Clear(); }
+    }
+
+    private sealed class PausedWriter : StringWriter
+    {
+        private readonly ManualResetEvent entered, released;
+        public PausedWriter(ManualResetEvent entered, ManualResetEvent released)
+        { this.entered = entered; this.released = released; }
+        public override void Flush()
+        {
+            entered.Set();
+            if (!released.WaitOne(6000)) throw new TimeoutException("Fake disk flush did not unblock");
+        }
+    }
+
+    internal static void Test()
+    {
+        using (var entered = new ManualResetEvent(false))
+        using (var released = new ManualResetEvent(false))
+        using (var writer = new PausedWriter(entered, released))
+        {
+            var output = new FrameOutput();
+            output.Add("first");
+            Task flush = Task.Run(() => output.Flush(writer));
+            try
+            {
+                if (!entered.WaitOne(3000)) throw new TimeoutException("Fake disk flush did not begin");
+                if (!Task.Run(() => output.Add("second")).Wait(2000))
+                    throw new TimeoutException("Frame producer blocked behind disk flush");
+            }
+            finally { released.Set(); flush.Wait(); }
+            output.Flush(writer);
+            if (output.Count != 2 || writer.ToString() != "first" + writer.NewLine + "second" + writer.NewLine)
+                throw new InvalidOperationException("Buffered frames were duplicated, lost, or reordered");
+        }
+    }
+}
+
 sealed class Session : IDisposable
 {
     public readonly string Folder;
@@ -285,12 +354,12 @@ sealed class Session : IDisposable
     private readonly List<Sample> recentSamples = new List<Sample>();
     private readonly List<StutterWindow> windows = new List<StutterWindow>();
     private readonly FrameReader parser = new FrameReader();
+    private readonly FrameOutput frameOutput = new FrameOutput();
     private readonly StreamWriter samples, frames, marks, stutters;
     private readonly string traceName = "TarkovMonitor-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
     private readonly Feed present;
     private readonly NvidiaCapture gpu;
     private long lastFrame;
-    private long frameCount;
     private long frameCallbackErrors;
     private long lastMarkerQpc;
     private long captureEnd = long.MaxValue;
@@ -363,10 +432,9 @@ sealed class Session : IDisposable
             lock (gate)
             {
                 if (frame.Qpc > Interlocked.Read(ref captureEnd)) return;
-                frames.WriteLine(string.Join(",", At(frame.Qpc).ToString("o"), Sample.N(Seconds(frame.Qpc)),
+                frameOutput.Add(string.Join(",", At(frame.Qpc).ToString("o"), Sample.N(Seconds(frame.Qpc)),
                     frame.Pid.ToString(), frame.Chain, Sample.N(frame.Ms), Sample.N(frame.GpuActive),
                     Sample.N(frame.Display), Sample.Bool(frame.Dropped)));
-                frameCount++;
                 recent.Add(frame);
                 foreach (var window in windows) window.Add(frame);
                 lastFrame = Math.Max(lastFrame, frame.Qpc);
@@ -422,12 +490,22 @@ sealed class Session : IDisposable
             foreach (var window in windows) window.Add(result);
             DetectLongFrame(result, now);
             FlushWindows(now, false);
-            frames.Flush();
         }
+        FlushFrames();
         samples.WriteLine(result.Csv());
         samples.Flush();
         Samples++;
         return result;
+    }
+
+    private void FlushFrames()
+    {
+        try { frameOutput.Flush(frames); }
+        catch (IOException error)
+        {
+            frameError = error;
+            throw new IOException("逐帧写入失败，本次录制将保存并停止。", error);
+        }
     }
 
     public void Mark()
@@ -487,7 +565,7 @@ sealed class Session : IDisposable
             "塔科夫卡顿记录器 1.2", "状态  " + state, "开始  " + start.ToString("o"),
             "记录时长（秒）  " + Sample.N(Elapsed.TotalSeconds), "硬件采样数  " + Samples,
             "手动卡顿标记  " + Marks, "自动长帧标记  " + AutomaticMarks,
-            "单帧记录数  " + frameCount, "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
+            "单帧记录数  " + frameOutput.Count, "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
             "NVIDIA GPU  " + (gpuReading == null ? "" : gpuReading.Name + " · 驱动 " + gpuReading.Driver),
             gpu == null ? "" : "GPU 采集  " + gpu.Diagnostic,
             "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe",
@@ -539,7 +617,15 @@ sealed class Session : IDisposable
         if (audit != null) audit.Dispose();
         if (temperatures != null) temperatures.Dispose();
         if (metrics != null) metrics.Dispose();
-        try { if (stutters != null) FlushWindows(ended, true); }
+        try
+        {
+            if (frames != null && frameError == null)
+            {
+                try { FlushFrames(); }
+                catch (IOException) { /* The report records the failure and closes the remaining files. */ }
+            }
+            if (stutters != null) FlushWindows(ended, true);
+        }
         finally
         {
             if (samples != null) samples.Dispose();

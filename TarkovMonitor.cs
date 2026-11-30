@@ -583,6 +583,7 @@ sealed class MonitorWindow : Form
         if (!WaitForShutdownSave(unfinishedSave.Task, 30))
             throw new InvalidOperationException("Shutdown did not recognize completed save");
         NvidiaCapture.TestRetryPolicy();
+        FrameOutput.Test();
         var detection = new GameWatch();
         if (detection.ShouldStart(0) || !detection.ShouldStart(42)) throw new InvalidOperationException("Game launch detection");
         detection.Begin(42);
@@ -725,7 +726,8 @@ sealed class MonitorWindow : Form
             if (!window.IsDisposed || Directory.GetFiles(automationFolder, "*.zip").Length != 1)
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
-        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS\nPID " + live.GamePid
+        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
+            + "\nFrame enqueue during blocked flush, row ordering: PASS\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
