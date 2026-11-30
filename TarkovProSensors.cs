@@ -209,10 +209,11 @@ sealed class GpuReading
 sealed class NvidiaCapture : IDisposable
 {
     private enum AttemptEnd { Stopped, Exited, TimedOut, Failed }
-    private enum RetryAction { Retry, UseBasic }
+    private enum RetryAction { Retry, UseBasic, GiveUp }
     private const int FirstReadingTimeoutSeconds = 18;
     private const int ReadingGapTimeoutSeconds = 8;
     private const int InitialTimeoutsBeforeFallback = 2;
+    private const int InitialFailureLimit = 6;
     private const string ExtendedFields = "name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total"
         + ",temperature.gpu,temperature.memory,clocks.gr,clocks.mem,power.draw,power.limit,pstate"
         + ",clocks_event_reasons.active,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.sw_power_cap,fan.speed";
@@ -259,6 +260,11 @@ sealed class NvidiaCapture : IDisposable
             if (basic) basicError = error;
             else extendedError = error;
             RetryAction action = policy.AfterAttempt(end, received);
+            if (action == RetryAction.GiveUp)
+            {
+                status = "GPU 采集不可用";
+                return;
+            }
             if (action == RetryAction.UseBasic)
             {
                 status = "GPU 切换基础模式";
@@ -276,13 +282,14 @@ sealed class NvidiaCapture : IDisposable
     private sealed class RetryPolicy
     {
         private bool hasReadings;
-        private int consecutiveInitialTimeouts;
+        private int failures, consecutiveInitialTimeouts;
         public bool Basic { get; private set; }
 
         public RetryAction AfterAttempt(AttemptEnd end, bool received)
         {
             hasReadings |= received;
             if (hasReadings) return RetryAction.Retry;
+            if (++failures >= InitialFailureLimit) return RetryAction.GiveUp;
             if (Basic) return RetryAction.Retry;
 
             consecutiveInitialTimeouts = end == AttemptEnd.TimedOut ? consecutiveInitialTimeouts + 1 : 0;
@@ -299,9 +306,15 @@ sealed class NvidiaCapture : IDisposable
         if (cold.AfterAttempt(AttemptEnd.TimedOut, false) != RetryAction.Retry
             || cold.AfterAttempt(AttemptEnd.TimedOut, false) != RetryAction.UseBasic || !cold.Basic)
             throw new InvalidOperationException("NVIDIA cold timeouts did not select basic mode");
+        for (int i = 0; i < InitialFailureLimit - 3; i++)
+            if (cold.AfterAttempt(AttemptEnd.Failed, false) != RetryAction.Retry)
+                throw new InvalidOperationException("NVIDIA initial retries ended early");
+        if (cold.AfterAttempt(AttemptEnd.Exited, false) != RetryAction.GiveUp)
+            throw new InvalidOperationException("NVIDIA initial retry limit did not take effect");
+
         var warm = new RetryPolicy();
         warm.AfterAttempt(AttemptEnd.TimedOut, true);
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i <= InitialFailureLimit; i++)
             if (warm.AfterAttempt(AttemptEnd.Exited, false) != RetryAction.Retry || warm.Basic)
                 throw new InvalidOperationException("NVIDIA proven mode must keep retrying without fallback");
 
