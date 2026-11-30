@@ -230,7 +230,14 @@ sealed class NvidiaCapture : IDisposable
     public int Pid { get { return Volatile.Read(ref pid); } }
     public string Diagnostic
     {
-        get { return string.Join(" · ", new[] { status, extendedError, basicError }.Where(value => !string.IsNullOrEmpty(value))); }
+        get
+        {
+            if (worker == null) return status + " · 未找到 nvidia-smi";
+            string extended = extendedError;
+            string basic = basicError;
+            return status + (extended == null ? "" : " · 扩展模式曾发生：" + extended)
+                + (basic == null ? "" : " · 基础模式曾发生：" + basic);
+        }
     }
 
     public NvidiaCapture(string path)
@@ -238,7 +245,6 @@ sealed class NvidiaCapture : IDisposable
         if (path == null)
         {
             status = "GPU 采集不可用";
-            basicError = "未找到 nvidia-smi";
             return;
         }
         worker = new Thread(() => Run(path)) { IsBackground = true, Name = "NVIDIA telemetry" };
