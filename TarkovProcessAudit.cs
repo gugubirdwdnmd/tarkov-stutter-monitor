@@ -77,8 +77,10 @@ sealed class ProcessAudit : IDisposable
     }
 
     private const int TopPerMetric = 8;
+    private const int HoldBatches = 10;
     private const double CpuFloor = 6, IoFloor = .1, GpuFloor = 2, CommitFloor = 256, FaultFloor = 150;
     private readonly string target;
+    private readonly SelectionHold selectionHold = new SelectionHold();
     private sealed class Series
     {
         private readonly Queue<Entry> samples = new Queue<Entry>();
@@ -245,6 +247,7 @@ sealed class ProcessAudit : IDisposable
             row.Spike = IdentifySpikes(prefix, row);
         }
         HashSet<int> selected = SelectProcesses(current.Values);
+        selectionHold.IncludeHeld(selected);
         foreach (Entry row in current.Values)
         {
             if (!selected.Contains(row.Id)) continue;
@@ -293,6 +296,23 @@ sealed class ProcessAudit : IDisposable
             keep.Add(id);
     }
 
+    private sealed class SelectionHold
+    {
+        private readonly Dictionary<int, long> through = new Dictionary<int, long>();
+        private long batch;
+
+        public void IncludeHeld(HashSet<int> selected)
+        {
+            batch++;
+            foreach (int id in selected) through[id] = batch + HoldBatches - 1;
+            foreach (var pair in through.ToArray())
+            {
+                if (pair.Value < batch) through.Remove(pair.Key);
+                else selected.Add(pair.Key);
+            }
+        }
+    }
+
     internal static void TestSelection()
     {
         var entries = Enumerable.Range(1, 9).Reverse().Select(id => new Entry { Id = id, Cpu = CpuFloor }).ToList();
@@ -304,6 +324,17 @@ sealed class ProcessAudit : IDisposable
             || !IsGameName("EscapeFromTarkov.EXE#1", Session.Game)
             || IsGameName("EscapeFromTarkovLauncher", Session.Game))
             throw new InvalidOperationException("Top-N, thresholds, ties, or mandatory process selection failed");
+
+        var hold = new SelectionHold();
+        for (int i = 0; i < 16; i++)
+        {
+            var selected = new HashSet<int>();
+            if (i == 0) selected.Add(1);
+            if (i == 0 || i == 5) selected.Add(2);
+            hold.IncludeHeld(selected);
+            if (selected.Contains(1) != (i < 10) || selected.Contains(2) != (i < 15))
+                throw new InvalidOperationException("Ten-batch hold or renewal failed");
+        }
     }
 
     private bool IdentifySpikes(string prefix, Entry row)
