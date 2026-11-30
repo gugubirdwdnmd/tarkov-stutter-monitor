@@ -348,14 +348,26 @@ sealed class Feed : IDisposable
 
 sealed class FrameOutput
 {
+    private const int DefaultCapacity = 16384;
     private readonly object gate = new object();
+    private readonly int capacity;
     private List<string> queued = new List<string>();
     private List<string> writing = new List<string>();
+    private int pending;
+    private long dropped;
     public long Count { get; private set; }
+    public long Dropped { get { lock (gate) return dropped; } }
+
+    public FrameOutput(int capacity = DefaultCapacity) { this.capacity = capacity; }
 
     public void Add(string line)
     {
-        lock (gate) queued.Add(line);
+        lock (gate)
+        {
+            if (pending >= capacity) { dropped++; return; }
+            queued.Add(line);
+            pending++;
+        }
     }
 
     // Tick and Dispose are successive owners of the writer. Producers only append to queued.
@@ -376,7 +388,14 @@ sealed class FrameOutput
             }
             writer.Flush();
         }
-        finally { writing.Clear(); }
+        finally
+        {
+            lock (gate)
+            {
+                pending -= writing.Count;
+                writing.Clear();
+            }
+        }
     }
 
     private sealed class PausedWriter : StringWriter
@@ -397,7 +416,7 @@ sealed class FrameOutput
         using (var released = new ManualResetEvent(false))
         using (var writer = new PausedWriter(entered, released))
         {
-            var output = new FrameOutput();
+            var output = new FrameOutput(2);
             output.Add("first");
             Task flush = Task.Run(() => output.Flush(writer));
             try
@@ -405,6 +424,8 @@ sealed class FrameOutput
                 if (!entered.WaitOne(3000)) throw new TimeoutException("Fake disk flush did not begin");
                 if (!Task.Run(() => output.Add("second")).Wait(2000))
                     throw new TimeoutException("Frame producer blocked behind disk flush");
+                output.Add("must be dropped");
+                if (output.Dropped != 1) throw new InvalidOperationException("Frame buffer limit did not include the in-flight batch");
             }
             finally { released.Set(); flush.Wait(); }
             output.Flush(writer);
@@ -650,7 +671,8 @@ sealed class Session : IDisposable
             "塔科夫卡顿记录器 1.2", "状态  " + state, "开始  " + start.ToString("o"),
             "记录时长（秒）  " + Sample.N(Elapsed.TotalSeconds), "硬件采样数  " + Samples,
             "手动卡顿标记  " + Marks, "自动长帧标记  " + AutomaticMarks,
-            "单帧记录数  " + frameOutput.Count, "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
+            "单帧记录数  " + frameOutput.Count, "帧写盘队列溢出丢弃数  " + frameOutput.Dropped,
+            "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
             "NVIDIA GPU  " + (gpuReading == null ? "" : gpuReading.Name + " · 驱动 " + gpuReading.Driver),
             gpu == null ? "" : "GPU 采集  " + gpu.Diagnostic,
             "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe",
@@ -719,5 +741,20 @@ sealed class Session : IDisposable
             if (stutters != null) stutters.Dispose();
         }
         if (Samples > 0) WriteInfo("已停止");
+    }
+
+    internal static void TestFrameDrainOnStop(string root)
+    {
+        string folder;
+        using (var capture = new Session(root, "TarkovRecorderTestDummy"))
+        {
+            folder = capture.Folder;
+            capture.Tick(0);
+            capture.AcceptFrame("Application,ProcessID,SwapChainAddress,msBetweenPresents,QPCTime");
+            capture.AcceptFrame("fixture.exe,74123,0xF1,13.75," + Stopwatch.GetTimestamp());
+        }
+        if (!File.ReadLines(Path.Combine(folder, "frames.csv")).Any(line => line.Contains(",74123,F1,13.75,"))
+            || !File.ReadAllText(Path.Combine(folder, "report.txt")).Contains("帧写盘队列溢出丢弃数  0"))
+            throw new InvalidOperationException("Session stop did not drain the frame queue or report drops");
     }
 }

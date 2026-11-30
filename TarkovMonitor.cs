@@ -606,6 +606,7 @@ sealed class MonitorWindow : Form
             throw new InvalidOperationException("Shutdown did not recognize completed save");
         NvidiaCapture.TestRetryPolicy();
         FrameOutput.Test();
+        Session.TestFrameDrainOnStop(Path.Combine(folder, "frame-drain"));
         TarkovProgram.TestJobCleanup(folder);
         var detection = new GameWatch();
         if (detection.ShouldStart(0) || !detection.ShouldStart(42)) throw new InvalidOperationException("Game launch detection");
@@ -769,7 +770,7 @@ sealed class MonitorWindow : Form
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
         File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
-            + "\nFrame enqueue during blocked flush, row ordering, force-killed Job Object owner: PASS"
+            + "\nFrame enqueue during blocked flush, queue limit, stop drain, force-killed Job Object owner: PASS"
             + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
             + "\n" + findGameTiming + "\nPID " + live.GamePid
