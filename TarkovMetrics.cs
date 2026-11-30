@@ -454,7 +454,7 @@ sealed class Session : IDisposable
     private readonly FrameOutput frameOutput = new FrameOutput();
     private readonly StreamWriter samples, marks, stutters;
     private readonly TextWriter frames;
-    private readonly string traceName = "TarkovMonitor-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
+    private readonly string traceName = TarkovTraceCleanup.Prefix + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
     private readonly Feed present;
     private readonly NvidiaCapture gpu;
     private long lastFrame;

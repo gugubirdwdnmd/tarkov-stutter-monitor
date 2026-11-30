@@ -152,6 +152,7 @@ sealed class MonitorWindow : Form
     private readonly Func<int> findGame;
     private readonly string gameName;
     private readonly Func<string, TextWriter> openFrameWriter;
+    private readonly Task startupCleanup;
     private readonly Button start = Style.Button("开始录制", 108, true);
     private readonly Button mark = Style.Button("标记卡顿", 102);
     private readonly Button export = Style.Button("导出报告", 102);
@@ -181,14 +182,17 @@ sealed class MonitorWindow : Form
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr handle, int id);
 
-    public MonitorWindow() : this(DefaultRoot, Session.Game, () => Session.FindGame(), false) { }
+    public MonitorWindow() : this(DefaultRoot, Session.Game, () => Session.FindGame(), false,
+        null, Task.Run(() => { TarkovTraceCleanup.Run(); })) { }
 
-    private MonitorWindow(string root, string gameName, Func<int> findGame, bool testMode, Func<string, TextWriter> openFrameWriter = null)
+    private MonitorWindow(string root, string gameName, Func<int> findGame, bool testMode,
+        Func<string, TextWriter> openFrameWriter = null, Task startupCleanup = null)
     {
         reportRoot = root;
         this.gameName = gameName;
         this.findGame = findGame;
         this.openFrameWriter = openFrameWriter;
+        this.startupCleanup = startupCleanup;
         admin = testMode || IsAdmin();
         Text = "塔科夫卡顿记录器 1.2";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -326,7 +330,7 @@ sealed class MonitorWindow : Form
         if (saving || exportTask != null || recording != null) return;
         try
         {
-            recording = new RecordingWorker(reportRoot, gameName, pid, openFrameWriter);
+            recording = new RecordingWorker(reportRoot, gameName, pid, openFrameWriter, startupCleanup);
             watch.Begin(pid);
             visibleAutoMarks = visibleManualMarks = visibleSamples = 0;
             foreach (var chart in new[] { frames, hardware }) { chart.Values.Clear(); chart.Markers.Clear(); }
@@ -589,6 +593,7 @@ sealed class MonitorWindow : Form
     {
         Directory.CreateDirectory(folder);
         string findGameTiming = MeasureFindGame();
+        string traceCleanupCheck = TarkovTraceCleanup.Test();
         var mutableSample = new Sample { Gpu = 17, GpuState = "P2" };
         var displayCopy = new DisplaySample(mutableSample);
         mutableSample.Gpu = 99;
@@ -773,7 +778,7 @@ sealed class MonitorWindow : Form
             + "\nFrame enqueue during blocked flush, queue limit, stop drain, force-killed Job Object owner: PASS"
             + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
-            + "\n" + findGameTiming + "\nPID " + live.GamePid
+            + "\n" + findGameTiming + "\n" + traceCleanupCheck + "\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);

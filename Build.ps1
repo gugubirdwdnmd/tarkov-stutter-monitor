@@ -21,7 +21,8 @@ $sources = @(
     'TarkovStutterWindow.cs',
     'TarkovProcessAudit.cs',
     'TarkovGameWatch.cs',
-    'TarkovRecording.cs'
+    'TarkovRecording.cs',
+    'TarkovTraceCleanup.cs'
 ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $manifest = Join-Path $PSScriptRoot 'TarkovMonitor.manifest'
 $icon = Join-Path $PSScriptRoot 'TarkovMonitor.ico'
