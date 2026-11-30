@@ -1,0 +1,632 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+static class Style
+{
+    public static readonly Color Background = Color.FromArgb(15, 19, 19);
+    public static readonly Color Surface = Color.FromArgb(26, 34, 32);
+    public static readonly Color Grid = Color.FromArgb(58, 74, 69);
+    public static readonly Color Text = Color.FromArgb(234, 241, 234);
+    public static readonly Color Light = Color.FromArgb(170, 193, 180);
+    public static readonly Color Green = Color.FromArgb(179, 231, 156);
+    public static readonly Color Amber = Color.FromArgb(254, 195, 115);
+    public static readonly Color Blue = Color.FromArgb(131, 208, 237);
+
+    public static Font Font(float size, bool bold = false)
+    { return new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular); }
+
+    public static Label Label(string text, float size, Color color, bool bold = false)
+    { return new Label { Text = text, AutoSize = true, Font = Font(size, bold), ForeColor = color, Margin = new Padding(0) }; }
+
+    public static Button Button(string text, int width, bool primary = false)
+    {
+        var button = new Button { Text = text, Width = width, Height = 40, Font = Font(10, primary),
+            FlatStyle = FlatStyle.Flat, ForeColor = primary ? Background : Text,
+            BackColor = primary ? Green : Surface, UseVisualStyleBackColor = false, Cursor = Cursors.Hand,
+            Margin = new Padding(0, 0, 8, 0) };
+        button.FlatAppearance.BorderColor = primary ? Green : Grid;
+        return button;
+    }
+}
+
+sealed class Trend : Control
+{
+    private readonly bool timing;
+    public bool TemperatureMode { get; set; }
+    public readonly List<Sample> Values = new List<Sample>();
+    public readonly List<double> Markers = new List<double>();
+    private readonly Font small = Style.Font(9);
+    private readonly Font title = Style.Font(11, true);
+
+    public Trend(bool timing)
+    {
+        this.timing = timing;
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        BackColor = Style.Surface;
+        AccessibleName = timing ? "逐秒帧时间图" : "硬件占用趋势图";
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var graph = e.Graphics;
+        graph.SmoothingMode = SmoothingMode.AntiAlias;
+        float unit = graph.DpiX / 96f;
+        var area = RectangleF.FromLTRB(49 * unit, 42 * unit, Width - 20 * unit, Height - 27 * unit);
+        if (area.Width <= 0 || area.Height <= 0) return;
+        Label(graph, timing ? "帧时间  /  毫秒" : TemperatureMode ? "温度  /  °C" : "硬件占用  /  %", title, Style.Text, 14 * unit, 10 * unit);
+        string legend = timing ? "提交 P99 · 绿色     显示 P99 · 蓝色     最长帧 · 橙色" :
+            TemperatureMode ? "CPU · 绿色     GPU 核心 · 蓝色     显存 · 橙色" :
+            "最忙逻辑核 · 绿色     GPU · 蓝色     磁盘 · 橙色";
+        SizeF legendSize = graph.MeasureString(legend, small);
+        Label(graph, legend, small, Style.Light, Math.Max(150 * unit, Width - 17 * unit - legendSize.Width), 13 * unit);
+
+        double peak = Values.Select(value => value.Worst).DefaultIfEmpty().Max() ?? 0;
+        double displayPeak = Values.Select(value => value.DisplayP99).DefaultIfEmpty().Max() ?? 0;
+        double limit = timing ? Math.Max(50, Math.Ceiling(Math.Max(peak, displayPeak) / 50) * 50) : TemperatureMode ? 120 : 100;
+        for (int index = 0; index <= 4; index++)
+        {
+            float y = area.Bottom - area.Height * index / 4;
+            using (var line = new Pen(Style.Grid)) graph.DrawLine(line, area.Left, y, area.Right, y);
+            Label(graph, (limit * index / 4).ToString("0"), small, Style.Light, 8 * unit, y - 8 * unit);
+        }
+        Label(graph, "最近 90 秒", small, Style.Light, area.Left, area.Bottom + 4 * unit);
+        Label(graph, "现在", small, Style.Light, area.Right - 28 * unit, area.Bottom + 4 * unit);
+        double end = Values.Count > 0 ? Values.Last().Seconds : 0;
+        foreach (double marker in Markers.Where(marker => marker <= end && marker >= end - 90))
+        {
+            float x = X(area, end, marker);
+            using (var pen = new Pen(Style.Amber, unit) { DashStyle = DashStyle.Dash })
+                graph.DrawLine(pen, x, area.Top, x, area.Bottom);
+        }
+        if (timing)
+        {
+            Series(graph, area, end, limit, sample => sample.Worst, Style.Amber, unit);
+            Series(graph, area, end, limit, sample => sample.DisplayP99, Style.Blue, unit);
+            Series(graph, area, end, limit, sample => sample.P99, Style.Green, unit);
+        }
+        else if (TemperatureMode)
+        {
+            Series(graph, area, end, limit, sample => sample.CpuTemp, Style.Green, unit);
+            Series(graph, area, end, limit, sample => sample.GpuTemp, Style.Blue, unit);
+            Series(graph, area, end, limit, sample => sample.VramTemp, Style.Amber, unit);
+        }
+        else
+        {
+            Series(graph, area, end, limit, sample => sample.Core, Style.Green, unit);
+            Series(graph, area, end, limit, sample => sample.Gpu, Style.Blue, unit);
+            Series(graph, area, end, limit, sample => sample.Disk, Style.Amber, unit);
+        }
+    }
+
+    private static float X(RectangleF area, double end, double second)
+    { return area.Right - area.Width * (float)((end - second) / 90); }
+
+    private void Series(Graphics graph, RectangleF area, double end, double limit, Func<Sample, double?> get,
+        Color color, float unit)
+    {
+        using (var pen = new Pen(color, 1.6f * unit))
+        {
+            PointF? previous = null;
+            foreach (Sample value in Values)
+            {
+                if (value.Seconds < end - 90) continue;
+                double? reading = get(value);
+                if (!reading.HasValue) { previous = null; continue; }
+                var point = new PointF(X(area, end, value.Seconds),
+                    area.Bottom - area.Height * (float)Math.Min(1, reading.Value / limit));
+                if (previous.HasValue) graph.DrawLine(pen, previous.Value, point);
+                else graph.DrawEllipse(pen, point.X - unit, point.Y - unit, 2 * unit, 2 * unit);
+                previous = point;
+            }
+        }
+    }
+
+    private static void Label(Graphics graphics, string value, Font font, Color color, float x, float y)
+    { using (var brush = new SolidBrush(color)) graphics.DrawString(value, font, brush, x, y); }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { small.Dispose(); title.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
+sealed class MonitorWindow : Form
+{
+    private static readonly string DefaultRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TarkovMonitor", "Reports");
+    private readonly string reportRoot;
+    private readonly Func<int> findGame;
+    private readonly string gameName;
+    private readonly Button start = Style.Button("开始录制", 108, true);
+    private readonly Button mark = Style.Button("标记卡顿", 102);
+    private readonly Button export = Style.Button("导出报告", 102);
+    private readonly Button elevate = Style.Button("管理员模式", 112);
+    private readonly Label state = Style.Label("", 10, Style.Light);
+    private readonly Label footer = Style.Label("", 10, Style.Light);
+    private readonly Label activity = Style.Label("", 9, Style.Light);
+    private readonly Label[] readings = new Label[10];
+    private readonly Label[] details = new Label[10];
+    private readonly Trend frames = new Trend(true);
+    private readonly Trend hardware = new Trend(false);
+    private readonly Timer timer = new Timer { Interval = 1000 };
+    private readonly bool admin;
+    private readonly GameWatch watch = new GameWatch();
+    private readonly CheckBox closeAfterGame = new CheckBox { Text = "退游戏后关闭工具", Checked = true,
+        AutoSize = true, ForeColor = Style.Light, Anchor = AnchorStyles.Right, Margin = new Padding(0) };
+    private Session session;
+    private string latest;
+    private bool hotkey;
+    private bool saving, closeWhenSaved;
+    private int visibleAutoMarks;
+
+    [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr handle, int id);
+
+    public MonitorWindow() : this(DefaultRoot, Session.Game, () => Session.FindGame(), false) { }
+
+    private MonitorWindow(string root, string gameName, Func<int> findGame, bool testMode)
+    {
+        reportRoot = root;
+        this.gameName = gameName;
+        this.findGame = findGame;
+        admin = testMode || IsAdmin();
+        Text = "塔科夫卡顿记录器 1.2";
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        ClientSize = new Size(945, 712);
+        MinimumSize = new Size(790, 600);
+        BackColor = Style.Background;
+        ForeColor = Style.Text;
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = Style.Font(10);
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 8, Padding = new Padding(20, 14, 20, 12) };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (int height in new[] { 44, 48, 31, 152 })
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 54));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 46));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 23));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        Controls.Add(layout);
+        layout.Controls.Add(Style.Label(Text, 22, Style.Text, true), 0, 0);
+
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), WrapContents = false };
+        var folder = Style.Button("报告文件夹", 114);
+        var graphMode = Style.Button("查看负载曲线", 128);
+        hardware.TemperatureMode = true;
+        graphMode.Click += (sender, args) => {
+            hardware.TemperatureMode = !hardware.TemperatureMode;
+            hardware.AccessibleName = hardware.TemperatureMode ? "硬件温度趋势图" : "硬件占用趋势图";
+            graphMode.Text = hardware.TemperatureMode ? "查看负载曲线" : "查看温度曲线";
+            hardware.Invalidate();
+        };
+        buttons.Controls.AddRange(new Control[] { start, mark, export, folder, elevate, graphMode });
+        layout.Controls.Add(buttons, 0, 1);
+        var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 144));
+        state.Anchor = AnchorStyles.Left;
+        statusRow.Controls.Add(state, 0, 0);
+        statusRow.Controls.Add(closeAfterGame, 1, 0);
+        layout.Controls.Add(statusRow, 0, 2);
+
+        const int columns = 5;
+        var tileRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = columns, RowCount = 2,
+            Margin = new Padding(0, 0, 0, 4) };
+        for (int i = 0; i < columns; i++) tileRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        for (int i = 0; i < 2; i++) tileRow.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        string[] labels = { "实时 FPS", "1% Low", "P99 帧时间", "GPU 活动时间", "可用内存",
+            "CPU 温度", "GPU 核心温度", "GPU 核心频率", "显存占用", "GPU 功耗" };
+        for (int i = 0; i < readings.Length; i++)
+        {
+            var tile = new Panel { Dock = DockStyle.Fill, BackColor = Style.Surface,
+                Margin = new Padding(0, 0, i % columns < columns - 1 ? 8 : 0, 6) };
+            var caption = Style.Label(labels[i], 9, Style.Light);
+            caption.Location = new Point(10, 6);
+            readings[i] = Style.Label("—", 17, Style.Text, true);
+            readings[i].Location = new Point(10, 20);
+            details[i] = Style.Label("", 8.5f, Style.Light);
+            details[i].Location = new Point(10, 49);
+            tile.Controls.Add(caption);
+            tile.Controls.Add(readings[i]);
+            tile.Controls.Add(details[i]);
+            tileRow.Controls.Add(tile, i % columns, i / columns);
+        }
+        layout.Controls.Add(tileRow, 0, 3);
+        frames.Dock = hardware.Dock = DockStyle.Fill;
+        frames.Margin = new Padding(0, 0, 0, 8);
+        hardware.Margin = new Padding(0, 0, 0, 4);
+        layout.Controls.Add(frames, 0, 4);
+        layout.Controls.Add(hardware, 0, 5);
+        activity.Anchor = AnchorStyles.Left;
+        layout.Controls.Add(activity, 0, 6);
+        footer.Anchor = AnchorStyles.Left;
+        layout.Controls.Add(footer, 0, 7);
+
+        start.Click += (sender, args) => {
+            int pid = findGame();
+            if (session == null) Start(pid);
+            else { watch.StopByUser(pid); Stop(); }
+        };
+        mark.Click += (sender, args) => Mark();
+        export.Click += (sender, args) => Export();
+        folder.Click += (sender, args) => {
+            try { Directory.CreateDirectory(reportRoot); Process.Start("explorer.exe", "\"" + reportRoot + "\""); }
+            catch (Exception error) { ShowProblem(error); }
+        };
+        elevate.Click += (sender, args) => Elevate();
+        timer.Tick += (sender, args) => Tick();
+        mark.Enabled = false;
+        latest = Directory.Exists(reportRoot) ? Directory.GetDirectories(reportRoot).OrderByDescending(path => path).FirstOrDefault() : null;
+        export.Enabled = latest != null;
+        elevate.Enabled = !admin;
+        state.Text = admin ? "自动录制待命 · 等待塔科夫主程序" : "点「管理员模式」，启用自动录制与逐帧采集";
+        footer.Text = "退游戏后自动保存报告 ZIP。";
+        activity.Text = "录制时显示 CPU 与 I/O 最活跃进程。";
+
+        Load += (sender, args) => {
+            Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Size size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
+            Bounds = new Rectangle(area.X + (area.Width - size.Width) / 2, area.Y + (area.Height - size.Height) / 2, size.Width, size.Height);
+        };
+        if (!testMode) Shown += (sender, args) => { Tick(); timer.Start(); };
+        FormClosing += (sender, args) => {
+            if (session == null && !saving) return;
+            args.Cancel = true;
+            closeWhenSaved = true;
+            if (session != null) Stop();
+        };
+        FormClosed += (sender, args) => timer.Dispose();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+    }
+
+    private static bool IsAdmin()
+    {
+        using (var identity = WindowsIdentity.GetCurrent())
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    private void Elevate()
+    {
+        try
+        {
+            var child = Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas" });
+            if (child != null) { child.Dispose(); Close(); }
+        }
+        catch (Win32Exception error)
+        {
+            if (error.NativeErrorCode != 1223) ShowProblem(error);
+        }
+    }
+
+    private void Start(int pid)
+    {
+        if (saving || session != null) return;
+        try
+        {
+            session = new Session(reportRoot, gameName);
+            watch.Begin(pid);
+            visibleAutoMarks = 0;
+            latest = session.Folder;
+            foreach (var chart in new[] { frames, hardware }) { chart.Values.Clear(); chart.Markers.Clear(); }
+            hotkey = RegisterHotKey(Handle, 1, 0x4003, (uint)Keys.F9);
+            start.Text = "停止录制";
+            mark.Enabled = true;
+            elevate.Enabled = export.Enabled = false;
+            CaptureTick(pid);
+        }
+        catch (Exception error) { watch.StopByUser(pid); ShowProblem(error); }
+    }
+
+    private void Tick()
+    {
+        if (saving) return;
+        int pid = findGame();
+        if (session == null)
+        {
+            if (admin && watch.ShouldStart(pid)) Start(pid);
+            else if (admin && pid == 0) state.Text = "自动录制待命 · 等待塔科夫主程序";
+            return;
+        }
+        if (watch.HasEnded(pid))
+        {
+            closeWhenSaved = closeAfterGame.Checked && pid == 0;
+            Stop();
+            return;
+        }
+        CaptureTick(pid);
+    }
+
+    private void CaptureTick(int pid)
+    {
+        try
+        {
+            var sample = session.Tick(pid);
+            if (session.AutomaticMarks > visibleAutoMarks && session.LatestAutomaticMark.HasValue)
+            {
+                frames.Markers.Add(session.LatestAutomaticMark.Value);
+                hardware.Markers.Add(session.LatestAutomaticMark.Value);
+                visibleAutoMarks = session.AutomaticMarks;
+            }
+            Render(sample);
+            state.Text = session.Elapsed.ToString(@"hh\:mm\:ss") + "     " + session.FrameStatus(sample.GamePid);
+            activity.Text = session.ProcessStatus;
+            footer.Text = "手动标记 " + session.Marks + "  ·  自动长帧 " + session.AutomaticMarks + "     ·     " +
+                (hotkey ? "游戏里按 Ctrl + Alt + F9" : "快捷键不可用，可在窗口点「标记卡顿」");
+        }
+        catch (Exception error) { watch.StopByUser(pid); Stop(); ShowProblem(error); }
+    }
+
+    private void Render(Sample sample)
+    {
+        readings[0].Text = Format(sample.Fps, " FPS");
+        readings[1].Text = Format(sample.Fps1Low, " FPS");
+        readings[2].Text = Format(sample.P99, " ms");
+        readings[3].Text = Format(sample.GpuBusy, " ms");
+        readings[4].Text = Format(sample.FreeRam / 1024, " GB");
+        readings[5].Text = Format(sample.CpuTemp, " °C");
+        readings[6].Text = Format(sample.GpuTemp, " °C");
+        readings[7].Text = Format(sample.GpuClock, " MHz");
+        readings[8].Text = Format(sample.Vram / 1024, " GB");
+        readings[9].Text = Format(sample.GpuPower, " W");
+        details[0].Text = sample.Count > 0 ? "近两秒 " + sample.Count + " 帧" : "等待帧数据";
+        details[1].Text = "至少 100 帧";
+        details[2].Text = "最长 " + Format(sample.Worst, " ms");
+        details[3].Text = "显示 P99 " + Format(sample.DisplayP99, " ms");
+        details[4].Text = "磁盘延迟 " + Format(sample.DiskMs, " ms");
+        if (sample.CpuTemp.HasValue)
+            details[5].Text = "最忙核 " + Format(sample.Core, "%");
+        else
+            details[5].Text = !admin ? "固件读取需管理员" : sample.Seconds < 5 ? "等待读取传感器" : "传感器暂无读数";
+        details[6].Text = sample.GpuThermalCap == true ? "温度限频中" : "利用率 " + Format(sample.Gpu, "%");
+        details[6].ForeColor = sample.GpuThermalCap == true ? Style.Amber : Style.Light;
+        details[7].Text = "状态 " + (string.IsNullOrEmpty(sample.GpuState) ? "—" : sample.GpuState);
+        details[8].Text = "总计 " + Format(sample.TotalVram / 1024, " GB");
+        details[9].Text = sample.GpuPowerCap == true ? "功耗限制生效" : "功耗上限 " + Format(sample.GpuPowerLimit, " W");
+        details[9].ForeColor = sample.GpuPowerCap == true ? Style.Amber : Style.Light;
+        foreach (var chart in new[] { frames, hardware })
+        {
+            chart.Values.Add(sample);
+            chart.Values.RemoveAll(value => sample.Seconds - value.Seconds > 90);
+            chart.Markers.RemoveAll(value => sample.Seconds - value > 90);
+            chart.Invalidate();
+        }
+    }
+
+    private static string Format(double? value, string suffix)
+    { return value.HasValue ? value.Value.ToString("0.#") + suffix : "—"; }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == 0x0312 && message.WParam.ToInt32() == 1) Mark();
+        base.WndProc(ref message);
+    }
+
+    private void Mark()
+    {
+        if (session == null) return;
+        try
+        {
+            session.Mark();
+            double now = session.Elapsed.TotalSeconds;
+            frames.Markers.Add(now);
+            hardware.Markers.Add(now);
+            footer.Text = "已标记 " + DateTime.Now.ToString("HH:mm:ss") + "     ·     共 " + session.Marks + " 次";
+        }
+        catch (Exception error) { Stop(); ShowProblem(error); }
+    }
+
+    private async void Stop()
+    {
+        if (saving || session == null) return;
+        saving = true;
+        if (hotkey) UnregisterHotKey(Handle, 1);
+        hotkey = false;
+        var ended = session;
+        session = null;
+        start.Enabled = mark.Enabled = false;
+        state.Text = "正在停止采集并保存报告…";
+        try
+        {
+            await Task.Run(() => {
+                ended.Dispose();
+                Archive(ended.Folder, Path.Combine(reportRoot, ReportName(ended.Folder)));
+            });
+            state.Text = "已保存报告 ZIP";
+            footer.Text = "自动报告和原始记录可在「报告文件夹」找到。";
+        }
+        catch (Exception error)
+        {
+            closeWhenSaved = false;
+            state.Text = "报告保存遇到问题";
+            ShowProblem(error);
+        }
+        finally
+        {
+            saving = false;
+            start.Enabled = true;
+            start.Text = "开始录制";
+            elevate.Enabled = !admin;
+            export.Enabled = latest != null;
+        }
+        if (closeWhenSaved) Close();
+    }
+
+    private static string ReportName(string source)
+    { return "塔科夫卡顿报告_" + Path.GetFileName(source) + ".zip"; }
+
+    private void Export()
+    {
+        if (latest == null || session != null) return;
+        using (var dialog = new SaveFileDialog { Filter = "ZIP 报告 (*.zip)|*.zip",
+            FileName = ReportName(latest) })
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            try
+            {
+                Archive(latest, dialog.FileName);
+                footer.Text = "已导出，发出 ZIP 即可分享记录。";
+            }
+            catch (Exception error) { ShowProblem(error); }
+        }
+    }
+
+    private static void Archive(string source, string path)
+    {
+        string staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            ZipFile.CreateFromDirectory(source, staging, CompressionLevel.Fastest, false, System.Text.Encoding.UTF8);
+            if (File.Exists(path)) File.Replace(staging, path, null);
+            else File.Move(staging, path);
+        }
+        finally { if (File.Exists(staging)) File.Delete(staging); }
+    }
+
+    private void ShowProblem(Exception error)
+    { MessageBox.Show(this, error.Message, "记录器遇到问题", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+
+    public static void Test(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var detection = new GameWatch();
+        if (detection.ShouldStart(0) || !detection.ShouldStart(42)) throw new InvalidOperationException("Game launch detection");
+        detection.Begin(42);
+        if (detection.HasEnded(42) || detection.HasEnded(0) || !detection.HasEnded(0)) throw new InvalidOperationException("Game exit detection");
+        detection.StopByUser(42);
+        if (detection.ShouldStart(42) || detection.ShouldStart(0) || !detection.ShouldStart(51))
+            throw new InvalidOperationException("Manual stop should wait for next game launch");
+        var parser = new FrameReader();
+        parser.Parse("Application,ProcessID,SwapChainAddress,Runtime,msBetweenPresents,QPCTime");
+        var first = parser.Parse("EscapeFromTarkov.exe,44,0x000C,DXGI,12.5,123");
+        var second = parser.Parse("EscapeFromTarkov.exe,44,0x000C,DXGI,80,145");
+        if (first == null || second == null || first.Qpc != 123 || second.Ms != 80)
+            throw new InvalidOperationException("PresentMon CSV parsing failed");
+        var synthetic = new Sample();
+        FrameReader.Summarize(synthetic, new[] { first, second }, 44);
+        if (synthetic.P99 != 80 || synthetic.Over50 != 1 || synthetic.Count != 2)
+            throw new InvalidOperationException("Frame aggregation failed");
+        long marker = 20 * Stopwatch.Frequency;
+        var windowTest = new StutterWindow(marker, DateTimeOffset.Now, 20);
+        first.Qpc = marker - 10 * Stopwatch.Frequency;
+        second.Qpc = marker - 2 * Stopwatch.Frequency;
+        windowTest.Add(first);
+        windowTest.Add(second);
+        windowTest.Add(new Sample { Seconds = 22, CpuTemp = 87, GpuThermalCap = true });
+        string[] windowColumns = windowTest.Csv(marker + 3 * Stopwatch.Frequency).Split(',');
+        if (windowColumns[6] != "3" || windowColumns[7] != "12.5" || windowColumns[8] != "80"
+            || windowColumns[16] != "87" || windowColumns[25] != "1")
+            throw new InvalidOperationException("Marker context summary failed");
+        var gpuTest = GpuReading.ParseNvidia("GPU,616.92,50,12,4000,8000,74,N/A,1000,2000,32,N/A,P2,0x0000000000000064,Not Active,Active,N/A", marker);
+        if (gpuTest == null || gpuTest.Temp != 74 || gpuTest.Power != 32
+            || gpuTest.ThermalCap != true || gpuTest.PowerCap != true || gpuTest.VramTemp.HasValue)
+            throw new InvalidOperationException("NVIDIA temperature/clock/power parsing failed");
+        string replay = Path.Combine(folder, "presentmon-replay.csv");
+        if (File.Exists(replay))
+        {
+            var realParser = new FrameReader();
+            var real = File.ReadLines(replay).Select(realParser.Parse).FirstOrDefault(frame => frame != null);
+            if (real == null || real.Pid <= 0 || real.Qpc <= 0 || real.Ms <= 0 || !real.GpuActive.HasValue)
+                throw new InvalidOperationException("PresentMon test trace CSV parsing failed");
+        }
+        Sample live = null;
+        string reportFolder;
+        string frameState;
+        using (var capture = new Session(folder))
+        {
+            capture.Tick();
+            capture.Mark();
+            for (int i = 0; i < 4; i++)
+            {
+                System.Threading.Thread.Sleep(1000);
+                live = capture.Tick();
+            }
+            if (!live.Cpu.HasValue || !live.Core.HasValue || !live.TotalRam.HasValue || !live.Read.HasValue)
+                throw new InvalidOperationException("Windows telemetry is missing");
+            frameState = capture.FrameStatus(live.GamePid);
+            reportFolder = capture.Folder;
+        }
+        string zip = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".zip");
+        Archive(reportFolder, zip);
+        using (var archive = ZipFile.OpenRead(zip))
+        {
+            if (archive.Entries.Count != 11 || archive.GetEntry("markers.csv") == null || archive.GetEntry("frames.csv") == null
+                || archive.GetEntry("stutter_windows.csv") == null || archive.GetEntry("process_samples.csv") == null)
+                throw new InvalidOperationException("Report packaging failed");
+        }
+        if (File.ReadLines(Path.Combine(reportFolder, "process_index.csv")).Skip(1).Count() < 10
+            || !File.ReadLines(Path.Combine(reportFolder, "cpu_cores.csv")).Skip(1).Any()
+            || !File.ReadLines(Path.Combine(reportFolder, "devices.csv")).Skip(1).Any()
+            || !File.ReadLines(Path.Combine(reportFolder, "observer.csv")).Skip(1).Any())
+            throw new InvalidOperationException("Process / CPU / device collection did not produce data");
+        string automationFolder = Path.Combine(folder, "automation");
+        int probe = 0;
+        using (var window = new MonitorWindow(automationFolder, "TarkovRecorderTestDummy", () => probe, true))
+        {
+            window.Show();
+            live.Fps = synthetic.Fps;
+            live.P99 = synthetic.P99;
+            live.Worst = synthetic.Worst;
+            window.Render(live);
+            Application.DoEvents();
+            using (var bitmap = new Bitmap(window.Width, window.Height))
+            {
+                window.DrawToBitmap(bitmap, new Rectangle(0, 0, window.Width, window.Height));
+                bitmap.Save(Path.Combine(folder, "window.png"));
+            }
+            window.Tick();
+            if (window.session != null) throw new InvalidOperationException("Started without the game");
+            probe = 42;
+            window.Tick();
+            if (window.session == null) throw new InvalidOperationException("Automatic recording did not start");
+            probe = 0;
+            window.Tick();
+            if (window.session == null) throw new InvalidOperationException("Transient game absence was not debounced");
+            window.Tick();
+            var wait = Stopwatch.StartNew();
+            while (!window.IsDisposed && wait.ElapsedMilliseconds < 10000)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(20);
+            }
+            if (!window.IsDisposed || Directory.GetFiles(automationFolder, "*.zip").Length != 1)
+                throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
+        }
+        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nPID " + live.GamePid
+            + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
+            + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
+            + "\n" + frameState + "\n" + zip);
+    }
+}
+
+static class TarkovProgram
+{
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        if (args.Length == 2 && args[0] == "--self-test")
+        {
+            try { MonitorWindow.Test(args[1]); return 0; }
+            catch (Exception error) { File.WriteAllText(Path.Combine(args[1], "result.txt"), error.ToString()); return 1; }
+        }
+        Application.Run(new MonitorWindow());
+        return 0;
+    }
+}

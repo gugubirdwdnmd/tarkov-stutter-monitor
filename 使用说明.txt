@@ -1,0 +1,36 @@
+塔科夫卡顿记录器 1.2
+
+把 ZIP 全部解压到同一个文件夹，然后打开「塔科夫卡顿记录器.exe」。
+首次点「管理员模式」并确认 Windows 的提示。看到「自动录制待命」后，可以最小化窗口。
+工具发现 EscapeFromTarkov.exe 就开始录制，游戏已经在运行时也能识别。
+主程序退出后，工具会自动停止、打包报告 ZIP，再退出自身。
+取消勾选「退游戏后关闭工具」，可以在保存后继续等待下一次启动。
+游戏内 Ctrl + Alt + F9 仍可手动标记，也会自动标出显著长帧。
+
+报告默认位置
+  %LOCALAPPDATA%\TarkovMonitor\Reports
+把最新的「塔科夫卡顿报告_……zip」发给协助排查的人。有明显卡顿时可附上地图、动作、画面定住或人物回弹。
+
+报告内容
+  frames.csv           游戏逐帧间隔、GPU 活动时长、显示更新和丢弃标志
+  seconds.csv          整机 CPU/内存/磁盘、温度、功耗、频率、供电、DPC 与中断
+  cpu_cores.csv        各逻辑核占用、报告频率、实际频率、性能百分比和 Windows 限制标志
+  process_index.csv    进程名、PID 与报告内 process_id 对照
+  process_samples.csv  每批可见进程的 CPU、内存、进程 I/O、页面错误与 GPU 指标
+  process_spikes.csv   与同进程前几次采样比较后标出的用量突增
+  devices.csv          各物理盘延迟、队列、读写速度，以及各网卡吞吐和错误计数
+  observer.csv         监控器每批处理时间和可见进程数
+  markers.csv          手动标记、自动长帧的真实时间戳
+  stutter_windows.csv  每次标记前后各 5 秒和之前的帧时间对照
+  report.txt           采集概况、监控子程序 PID 与口径说明
+
+逐帧用 Windows ETW，硬件约每秒一次，进程及设备约每 1.5 秒在后台批量采样。
+进程 CPU 单核口径可以超过 100%，另有整机口径。进程 I/O 可能包含文件、网络和设备，不能直接当作磁盘 I/O。
+进程 GPU 占用取它最忙的引擎；网卡指标是接口总量。极短的进程或瞬时活动可能落在抽样之间。
+CPU 温度可读时由 Lenovo 固件或已运行的 Libre Hardware Monitor 提供，其他未提供的计数器留空。
+空闲降频、游戏加载和切换窗口都有可能产生变化。结合负载、帧时间和事件位置判断。
+分享 ZIP 会包含记录期间的进程名和硬件指标。工具不会保存命令行、进程路径、游戏画面、聊天或网络内容。
+本机采集和保存，不注入游戏，也不会自动上传报告。
+
+PresentMon 来源 https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0
+授权见 PresentMon-LICENSE.txt。
