@@ -584,11 +584,12 @@ sealed class Session : IDisposable
         }
     }
 
-    public void Mark()
+    public double Mark(long timestamp)
     {
-        long now = Stopwatch.GetTimestamp();
-        lock (gate) AddMarker(now, "stutter");
+        long qpc = Math.Max(baseline, timestamp);
+        lock (gate) AddMarker(qpc, "stutter");
         Marks++;
+        return Seconds(qpc);
     }
 
     private void DetectLongFrame(Sample sample, long now)

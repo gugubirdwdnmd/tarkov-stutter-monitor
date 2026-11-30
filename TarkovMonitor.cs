@@ -44,7 +44,7 @@ sealed class Trend : Control
 {
     private readonly bool timing;
     public bool TemperatureMode { get; set; }
-    public readonly List<Sample> Values = new List<Sample>();
+    public readonly List<DisplaySample> Values = new List<DisplaySample>();
     public readonly List<double> Markers = new List<double>();
     private readonly Font small = Style.Font(9);
     private readonly Font title = Style.Font(11, true);
@@ -114,13 +114,13 @@ sealed class Trend : Control
     private static float X(RectangleF area, double end, double second)
     { return area.Right - area.Width * (float)((end - second) / 90); }
 
-    private void Series(Graphics graph, RectangleF area, double end, double limit, Func<Sample, double?> get,
+    private void Series(Graphics graph, RectangleF area, double end, double limit, Func<DisplaySample, double?> get,
         Color color, float unit)
     {
         using (var pen = new Pen(color, 1.6f * unit))
         {
             PointF? previous = null;
-            foreach (Sample value in Values)
+            foreach (DisplaySample value in Values)
             {
                 if (value.Seconds < end - 90) continue;
                 double? reading = get(value);
@@ -168,13 +168,14 @@ sealed class MonitorWindow : Form
     private readonly GameWatch watch = new GameWatch();
     private readonly CheckBox closeAfterGame = new CheckBox { Text = "退游戏后关闭工具", Checked = true,
         AutoSize = true, ForeColor = Style.Light, Anchor = AnchorStyles.Right, Margin = new Padding(0) };
-    private Session session;
+    private RecordingWorker recording;
     private string latest;
     private bool hotkey;
     private bool saving, closeWhenSaved;
     private bool closingForSystem;
-    private Task saveTask, exportTask;
-    private int visibleAutoMarks;
+    private Task<RecordingResult> saveTask;
+    private Task exportTask;
+    private int visibleAutoMarks, visibleManualMarks, visibleSamples;
 
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr handle, int id);
@@ -268,7 +269,7 @@ sealed class MonitorWindow : Form
 
         start.Click += (sender, args) => {
             int pid = findGame();
-            if (session == null) Start(pid);
+            if (recording == null) Start(pid);
             else { watch.StopByUser(pid); Stop(); }
         };
         mark.Click += (sender, args) => Mark();
@@ -320,19 +321,18 @@ sealed class MonitorWindow : Form
 
     private void Start(int pid)
     {
-        if (saving || exportTask != null || session != null) return;
+        if (saving || exportTask != null || recording != null) return;
         try
         {
-            session = new Session(reportRoot, gameName);
+            recording = new RecordingWorker(reportRoot, gameName, pid);
             watch.Begin(pid);
-            visibleAutoMarks = 0;
-            latest = session.Folder;
+            visibleAutoMarks = visibleManualMarks = visibleSamples = 0;
             foreach (var chart in new[] { frames, hardware }) { chart.Values.Clear(); chart.Markers.Clear(); }
             hotkey = RegisterHotKey(Handle, 1, 0x4003, (uint)Keys.F9);
             start.Text = "停止录制";
             mark.Enabled = true;
             elevate.Enabled = export.Enabled = false;
-            CaptureTick(pid);
+            state.Text = "正在启动采集…";
         }
         catch (Exception error) { watch.StopByUser(pid); ShowProblem(error); }
     }
@@ -341,10 +341,16 @@ sealed class MonitorWindow : Form
     {
         if (saving || exportTask != null) return;
         int pid = findGame();
-        if (session == null)
+        if (recording == null)
         {
             if (admin && watch.ShouldStart(pid)) Start(pid);
             else if (admin && pid == 0) state.Text = "自动录制待命 · 等待塔科夫主程序";
+            return;
+        }
+        if (recording.Completion.IsCompleted)
+        {
+            watch.StopByUser(pid);
+            Stop();
             return;
         }
         if (watch.HasEnded(pid))
@@ -353,31 +359,38 @@ sealed class MonitorWindow : Form
             Stop();
             return;
         }
-        CaptureTick(pid);
+        recording.UpdateGamePid(pid);
+        RefreshRecording(recording.Latest);
     }
 
-    private void CaptureTick(int pid)
+    private void RefreshRecording(RecordingSnapshot snapshot)
     {
-        try
+        if (snapshot == null) return;
+        if (snapshot.AutomaticMarks > visibleAutoMarks && snapshot.LatestAutomaticMark.HasValue)
         {
-            var sample = session.Tick(pid);
-            if (session.AutomaticMarks > visibleAutoMarks && session.LatestAutomaticMark.HasValue)
-            {
-                frames.Markers.Add(session.LatestAutomaticMark.Value);
-                hardware.Markers.Add(session.LatestAutomaticMark.Value);
-                visibleAutoMarks = session.AutomaticMarks;
-            }
-            Render(sample);
-            state.Text = session.Elapsed.ToString(@"hh\:mm\:ss") + "     " + session.FrameStatus(sample.GamePid);
-            gpuState.Text = session.GpuStatus;
-            activity.Text = session.ProcessStatus;
-            footer.Text = "手动标记 " + session.Marks + "  ·  自动长帧 " + session.AutomaticMarks + "     ·     " +
-                (hotkey ? "游戏里按 Ctrl + Alt + F9" : "快捷键不可用，可在窗口点「标记卡顿」");
+            frames.Markers.Add(snapshot.LatestAutomaticMark.Value);
+            hardware.Markers.Add(snapshot.LatestAutomaticMark.Value);
+            visibleAutoMarks = snapshot.AutomaticMarks;
         }
-        catch (Exception error) { watch.StopByUser(pid); Stop(); ShowProblem(error); }
+        if (snapshot.Marks > visibleManualMarks && snapshot.LatestManualMark.HasValue)
+        {
+            frames.Markers.Add(snapshot.LatestManualMark.Value);
+            hardware.Markers.Add(snapshot.LatestManualMark.Value);
+            visibleManualMarks = snapshot.Marks;
+        }
+        if (snapshot.Samples > visibleSamples)
+        {
+            Render(snapshot.Sample);
+            visibleSamples = snapshot.Samples;
+        }
+        state.Text = snapshot.Elapsed.ToString(@"hh\:mm\:ss") + "     " + snapshot.FrameStatus;
+        gpuState.Text = snapshot.GpuStatus;
+        activity.Text = snapshot.ProcessStatus;
+        footer.Text = "手动标记 " + snapshot.Marks + "  ·  自动长帧 " + snapshot.AutomaticMarks + "     ·     " +
+            (hotkey ? "游戏里按 Ctrl + Alt + F9" : "快捷键不可用，可在窗口点「标记卡顿」");
     }
 
-    private void Render(Sample sample)
+    private void Render(DisplaySample sample)
     {
         readings[0].Text = Format(sample.Fps, " FPS");
         readings[1].Text = Format(sample.Fps1Low, " FPS");
@@ -424,16 +437,8 @@ sealed class MonitorWindow : Form
 
     private void Mark()
     {
-        if (session == null) return;
-        try
-        {
-            session.Mark();
-            double now = session.Elapsed.TotalSeconds;
-            frames.Markers.Add(now);
-            hardware.Markers.Add(now);
-            footer.Text = "已标记 " + DateTime.Now.ToString("HH:mm:ss") + "     ·     共 " + session.Marks + " 次";
-        }
-        catch (Exception error) { Stop(); ShowProblem(error); }
+        if (recording != null && recording.RequestMark(Stopwatch.GetTimestamp()))
+            footer.Text = "已接收标记 " + DateTime.Now.ToString("HH:mm:ss");
     }
 
     private void HandleClosing(object sender, FormClosingEventArgs args)
@@ -444,10 +449,10 @@ sealed class MonitorWindow : Form
             WaitForShutdownSave(BeginSave() ?? exportTask, 3000);
             return;
         }
-        if (session == null && !saving && exportTask == null) return;
+        if (recording == null && !saving && exportTask == null) return;
         args.Cancel = true;
         closeWhenSaved = true;
-        if (session != null) Stop();
+        if (recording != null) Stop();
     }
 
     private static bool IsSystemClose(CloseReason reason)
@@ -459,31 +464,37 @@ sealed class MonitorWindow : Form
         catch (AggregateException) { return false; }
     }
 
-    private Task BeginSave()
+    private Task<RecordingResult> BeginSave()
     {
-        if (session == null) return saveTask;
+        if (recording == null) return saveTask;
         saving = true;
         if (hotkey) UnregisterHotKey(Handle, 1);
         hotkey = false;
-        var ended = session;
-        session = null;
+        var ended = recording;
+        recording = null;
         start.Enabled = mark.Enabled = false;
         state.Text = "正在停止采集并保存报告…";
         gpuState.Text = "";
-        saveTask = Task.Run(() => {
-            ended.Dispose();
-            Archive(ended.Folder, Path.Combine(reportRoot, ReportName(ended.Folder)));
+        ended.RequestStop();
+        saveTask = Task.Run(async () => {
+            RecordingResult result = await ended.Completion.ConfigureAwait(false);
+            if (result.Folder == null) return result;
+            try { Archive(result.Folder, Path.Combine(reportRoot, ReportName(result.Folder))); }
+            catch (Exception error) { return new RecordingResult(result.Folder, result.Error ?? error); }
+            return result;
         });
         return saveTask;
     }
 
     private async void Stop()
     {
-        if (saving || session == null) return;
+        if (saving || recording == null) return;
         try
         {
-            await BeginSave();
+            RecordingResult result = await BeginSave();
             if (closingForSystem || IsDisposed) return;
+            if (result.Folder != null) latest = result.Folder;
+            if (result.Error != null) throw result.Error;
             state.Text = "已保存报告 ZIP";
             footer.Text = "自动报告和原始记录可在「报告文件夹」找到。";
         }
@@ -514,12 +525,12 @@ sealed class MonitorWindow : Form
 
     private void Export()
     {
-        if (latest == null || session != null || saving || exportTask != null) return;
+        if (latest == null || recording != null || saving || exportTask != null) return;
         string source = latest;
         using (var dialog = new SaveFileDialog { Filter = "ZIP 报告 (*.zip)|*.zip",
             FileName = ReportName(source) })
         {
-            if (dialog.ShowDialog(this) == DialogResult.OK && session == null && !saving)
+            if (dialog.ShowDialog(this) == DialogResult.OK && recording == null && !saving)
                 ExportArchive(source, dialog.FileName);
         }
     }
@@ -573,6 +584,12 @@ sealed class MonitorWindow : Form
     public static void Test(string folder)
     {
         Directory.CreateDirectory(folder);
+        var mutableSample = new Sample { Gpu = 17, GpuState = "P2" };
+        var displayCopy = new DisplaySample(mutableSample);
+        mutableSample.Gpu = 99;
+        mutableSample.GpuState = "P8";
+        if (displayCopy.Gpu != 17 || displayCopy.GpuState != "P2")
+            throw new InvalidOperationException("Published UI sample changed with the collector sample");
         if (!IsSystemClose(CloseReason.WindowsShutDown) || !IsSystemClose(CloseReason.TaskManagerClosing)
             || IsSystemClose(CloseReason.UserClosing) || IsSystemClose(CloseReason.ApplicationExitCall))
             throw new InvalidOperationException("Shutdown close reasons failed");
@@ -640,7 +657,7 @@ sealed class MonitorWindow : Form
         using (var capture = new Session(folder))
         {
             capture.Tick();
-            capture.Mark();
+            capture.Mark(Stopwatch.GetTimestamp());
             for (int i = 0; i < 4; i++)
             {
                 System.Threading.Thread.Sleep(1000);
@@ -680,7 +697,7 @@ sealed class MonitorWindow : Form
             live.Fps = synthetic.Fps;
             live.P99 = synthetic.P99;
             live.Worst = synthetic.Worst;
-            window.Render(live);
+            window.Render(new DisplaySample(live));
             Application.DoEvents();
             using (var bitmap = new Bitmap(window.Width, window.Height))
             {
@@ -710,13 +727,27 @@ sealed class MonitorWindow : Form
                 finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext); }
             }
             window.Tick();
-            if (window.session != null) throw new InvalidOperationException("Started without the game");
+            if (window.recording != null) throw new InvalidOperationException("Started without the game");
             probe = 42;
             window.Tick();
-            if (window.session == null) throw new InvalidOperationException("Automatic recording did not start");
+            if (window.recording == null) throw new InvalidOperationException("Automatic recording did not start");
+            window.Mark();
+            var sampleWait = Stopwatch.StartNew();
+            RecordingSnapshot snapshot;
+            do
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(20);
+                snapshot = window.recording.Latest;
+            }
+            while ((snapshot == null || snapshot.Marks != 1) && sampleWait.ElapsedMilliseconds < 10000);
+            if (snapshot == null || snapshot.Marks != 1 || snapshot.Samples < 1 || !snapshot.LatestManualMark.HasValue
+                || string.IsNullOrEmpty(snapshot.FrameStatus) || string.IsNullOrEmpty(snapshot.GpuStatus)
+                || string.IsNullOrEmpty(snapshot.ProcessStatus))
+                throw new InvalidOperationException("Recording worker did not publish sample and marker state");
             probe = 0;
             window.Tick();
-            if (window.session == null) throw new InvalidOperationException("Transient game absence was not debounced");
+            if (window.recording == null) throw new InvalidOperationException("Transient game absence was not debounced");
             window.Tick();
             var wait = Stopwatch.StartNew();
             while (!window.IsDisposed && wait.ElapsedMilliseconds < 10000)
@@ -728,7 +759,8 @@ sealed class MonitorWindow : Form
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
         File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
-            + "\nFrame enqueue during blocked flush, row ordering, force-killed Job Object owner: PASS\nPID " + live.GamePid
+            + "\nFrame enqueue during blocked flush, row ordering, force-killed Job Object owner: PASS"
+            + "\nImmutable UI sample, worker snapshot and marker publication: PASS\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
