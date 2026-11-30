@@ -431,7 +431,8 @@ sealed class Session : IDisposable
     private readonly List<StutterWindow> windows = new List<StutterWindow>();
     private readonly FrameReader parser = new FrameReader();
     private readonly FrameOutput frameOutput = new FrameOutput();
-    private readonly StreamWriter samples, frames, marks, stutters;
+    private readonly StreamWriter samples, marks, stutters;
+    private readonly TextWriter frames;
     private readonly string traceName = "TarkovMonitor-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
     private readonly Feed present;
     private readonly NvidiaCapture gpu;
@@ -451,7 +452,7 @@ sealed class Session : IDisposable
     public string ProcessStatus { get { return audit == null ? "等待进程采样" : audit.Status; } }
     public string GpuStatus { get { return gpu == null ? "GPU 采集不可用" : gpu.Status; } }
 
-    public Session(string root, string target = Game)
+    public Session(string root, string target = Game, Func<string, TextWriter> openFrameWriter = null)
     {
         this.target = target;
         Folder = Path.Combine(root, start.ToString("yyyy-MM-dd_HH-mm-ss-fff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 5));
@@ -459,7 +460,14 @@ sealed class Session : IDisposable
         try
         {
             samples = Open("seconds.csv", Sample.Header);
-            frames = Open("frames.csv", "time,session_seconds,game_pid,swap_chain,ms_between_presents,ms_gpu_active,ms_between_display_changes,dropped");
+            const string frameHeader = "time,session_seconds,game_pid,swap_chain,ms_between_presents,ms_gpu_active,ms_between_display_changes,dropped";
+            if (openFrameWriter == null) frames = Open("frames.csv", frameHeader);
+            else
+            {
+                frames = openFrameWriter(Path.Combine(Folder, "frames.csv"));
+                frames.WriteLine(frameHeader);
+                frames.Flush();
+            }
             marks = Open("markers.csv", "time,session_seconds,event");
             stutters = Open("stutter_windows.csv", StutterWindow.Header);
             metrics = new Metrics();

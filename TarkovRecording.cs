@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -64,10 +65,10 @@ sealed class RecordingWorker
     public RecordingSnapshot Latest { get { return latest; } }
     public Task<RecordingResult> Completion { get { return completion.Task; } }
 
-    public RecordingWorker(string root, string target, int pid)
+    public RecordingWorker(string root, string target, int pid, Func<string, TextWriter> openFrameWriter = null)
     {
         gamePid = pid;
-        var thread = new Thread(() => Run(root, target)) { IsBackground = true, Name = "Tarkov session sampling" };
+        var thread = new Thread(() => Run(root, target, openFrameWriter)) { IsBackground = true, Name = "Tarkov session sampling" };
         try { thread.Start(); }
         catch { wake.Dispose(); throw; }
     }
@@ -95,14 +96,14 @@ sealed class RecordingWorker
         }
     }
 
-    private void Run(string root, string target)
+    private void Run(string root, string target, Func<string, TextWriter> openFrameWriter)
     {
         Session session = null;
         Exception error = null;
         try
         {
             // The sampling thread creates, uses and closes its PDH query and report writers.
-            session = new Session(root, target);
+            session = new Session(root, target, openFrameWriter);
             SampleUntilStopped(session);
         }
         catch (Exception failure) { error = failure; }

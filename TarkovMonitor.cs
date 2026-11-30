@@ -151,6 +151,7 @@ sealed class MonitorWindow : Form
     private readonly string reportRoot;
     private readonly Func<int> findGame;
     private readonly string gameName;
+    private readonly Func<string, TextWriter> openFrameWriter;
     private readonly Button start = Style.Button("开始录制", 108, true);
     private readonly Button mark = Style.Button("标记卡顿", 102);
     private readonly Button export = Style.Button("导出报告", 102);
@@ -182,11 +183,12 @@ sealed class MonitorWindow : Form
 
     public MonitorWindow() : this(DefaultRoot, Session.Game, () => Session.FindGame(), false) { }
 
-    private MonitorWindow(string root, string gameName, Func<int> findGame, bool testMode)
+    private MonitorWindow(string root, string gameName, Func<int> findGame, bool testMode, Func<string, TextWriter> openFrameWriter = null)
     {
         reportRoot = root;
         this.gameName = gameName;
         this.findGame = findGame;
+        this.openFrameWriter = openFrameWriter;
         admin = testMode || IsAdmin();
         Text = "塔科夫卡顿记录器 1.2";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -324,7 +326,7 @@ sealed class MonitorWindow : Form
         if (saving || exportTask != null || recording != null) return;
         try
         {
-            recording = new RecordingWorker(reportRoot, gameName, pid);
+            recording = new RecordingWorker(reportRoot, gameName, pid, openFrameWriter);
             watch.Begin(pid);
             visibleAutoMarks = visibleManualMarks = visibleSamples = 0;
             foreach (var chart in new[] { frames, hardware }) { chart.Values.Clear(); chart.Markers.Clear(); }
@@ -686,7 +688,11 @@ sealed class MonitorWindow : Form
             throw new InvalidOperationException("Process / CPU / device collection did not produce data");
         string automationFolder = Path.Combine(folder, "automation");
         int probe = 0;
-        using (var window = new MonitorWindow(automationFolder, "TarkovRecorderTestDummy", () => probe, true))
+        double uiResponseMs;
+        using (var blocked = new System.Threading.ManualResetEvent(false))
+        using (var release = new System.Threading.ManualResetEvent(false))
+        using (var window = new MonitorWindow(automationFolder, "TarkovRecorderTestDummy", () => probe, true,
+            path => new SlowTestWriter(path, blocked, release)))
         {
             window.Show();
             Size defaultSize = window.Size;
@@ -735,6 +741,7 @@ sealed class MonitorWindow : Form
             window.Tick();
             if (window.recording == null) throw new InvalidOperationException("Automatic recording did not start");
             window.Mark();
+            uiResponseMs = CheckWindowDuringBlockedFlush(window, blocked, release);
             var sampleWait = Stopwatch.StartNew();
             RecordingSnapshot snapshot;
             do
@@ -764,6 +771,7 @@ sealed class MonitorWindow : Form
         File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
             + "\nFrame enqueue during blocked flush, row ordering, force-killed Job Object owner: PASS"
             + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
+            + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
             + "\n" + findGameTiming + "\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
@@ -786,6 +794,47 @@ sealed class MonitorWindow : Form
             throw new InvalidOperationException("FindGame matched an unrelated process");
         return "FindGame on STA thread (20 calls): median " + Sample.N((elapsed[9] + elapsed[10]) / 2)
             + " ms, p95 " + Sample.N(elapsed[18]) + " ms, max " + Sample.N(elapsed[19]) + " ms";
+    }
+
+    private sealed class SlowTestWriter : StreamWriter
+    {
+        private readonly System.Threading.ManualResetEvent blocked, release;
+        private int flushes;
+
+        public SlowTestWriter(string path, System.Threading.ManualResetEvent blocked, System.Threading.ManualResetEvent release)
+            : base(path, false, new System.Text.UTF8Encoding(false))
+        { this.blocked = blocked; this.release = release; }
+
+        public override void Flush()
+        {
+            if (++flushes == 2)
+            {
+                blocked.Set();
+                if (!release.WaitOne(7000)) throw new TimeoutException("Test writer was not released");
+            }
+            base.Flush();
+        }
+    }
+
+    private static double CheckWindowDuringBlockedFlush(MonitorWindow window,
+        System.Threading.ManualResetEvent blocked, System.Threading.ManualResetEvent release)
+    {
+        try
+        {
+            if (!blocked.WaitOne(5000)) throw new TimeoutException("Injected frame writer did not block");
+            var watch = Stopwatch.StartNew();
+            double? handled = null;
+            window.BeginInvoke((Action)(() => { handled = watch.Elapsed.TotalMilliseconds; }));
+            while (!handled.HasValue && watch.ElapsedMilliseconds < 1000)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(1);
+            }
+            if (!handled.HasValue || handled.Value >= 1000 || window.recording.Latest != null)
+                throw new InvalidOperationException("Window did not handle its message while sampling was blocked");
+            return handled.Value;
+        }
+        finally { release.Set(); }
     }
 }
 
