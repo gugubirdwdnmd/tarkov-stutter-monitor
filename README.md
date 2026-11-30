@@ -26,3 +26,7 @@
 运行前确认 `PresentMon-2.6.0-x64.exe` 与编译出的 EXE 在同一个文件夹。点击程序内的「管理员模式」以启用自动录制和逐帧采集。NVIDIA 指标由显卡驱动附带的 `nvidia-smi` 提供。
 
 [PresentMon v2.6.0 上游源码](https://github.com/GameTechDev/PresentMon/tree/v2.6.0) · [官方发行包](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0) · [许可证](PresentMon-LICENSE.txt)
+
+## 进程采样和报告空间
+
+`process_samples.csv` 按 CPU、I/O、GPU、私有提交和页面错误分别保留过门槛的前 8 个进程，合并后去重。游戏与出现突增的进程始终写入。入选后只要仍可见，就至少连续写 10 批（含入选当批）。所有可见进程仍参与突增检测，可结合 `process_index.csv` 和 `process_spikes.csv` 阅读。具体门槛和规则版本写在 `report.txt`。窗口显示报告目录的大小快照，原始文件与 ZIP 仍由用户管理。

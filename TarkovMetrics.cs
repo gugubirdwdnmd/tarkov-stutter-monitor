@@ -686,6 +686,7 @@ sealed class Session : IDisposable
             "CPU 温度优先使用已运行的 Libre Hardware Monitor CPU Package，其次读取 Lenovo 固件传感器。",
             "温度和风扇约每两秒更新。无可靠读数时留空。限频标记是 NVIDIA 时钟限制状态的采样值。",
             "进程、各逻辑核、分盘和网卡约 1.5 秒批量采样。通过 process_id 关联进程名称、PID、采样与突增。",
+            ProcessAudit.SelectionDescription,
             "进程 CPU 为单核可超过 100% 的用量及整机百分比。进程 I/O 含文件、网络和设备 I/O，配合分盘延迟与吞吐判断。",
             "进程页面错误包含软、硬页面错误。系统 Pages Input/sec 用于判断是否伴随磁盘调页。",
             "GPU 进程占用是该进程最忙 GPU 引擎的占用。网卡值是接口总量。空白为无计数器或数据。",

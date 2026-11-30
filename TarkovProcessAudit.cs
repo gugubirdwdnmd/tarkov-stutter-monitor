@@ -77,6 +77,7 @@ sealed class ProcessAudit : IDisposable
     }
 
     private const int TopPerMetric = 8;
+    private const string RuleVersion = "v1";
     private const int HoldBatches = 10;
     private const double CpuFloor = 6, IoFloor = .1, GpuFloor = 2, CommitFloor = 256, FaultFloor = 150;
     private readonly string target;
@@ -113,6 +114,17 @@ sealed class ProcessAudit : IDisposable
         }
     }
     public readonly string CounterSet;
+    public static string SelectionDescription
+    {
+        get
+        {
+            return "进程采样已筛选 · 规则 " + RuleVersion + " · 各指标 Top " + TopPerMetric
+                + " · 入选至少写 " + HoldBatches + " 批（含当批，进程仍可见时）"
+                + " · 低限 CPU " + F(CpuFloor) + "%/单核、I/O " + F(IoFloor) + " MiB/s、GPU " + F(GpuFloor)
+                + "%、私有提交 " + F(CommitFloor) + " MiB、页面错误 " + F(FaultFloor) + "/s"
+                + " · 游戏和突增始终写入，全进程仍参与突增检测";
+        }
+    }
 
     public ProcessAudit(string folder, Func<long, DateTimeOffset> timestamp, Func<long, double> seconds, string target)
     {

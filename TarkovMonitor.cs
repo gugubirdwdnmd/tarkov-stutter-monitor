@@ -753,6 +753,8 @@ sealed class MonitorWindow : Form
                 || archive.GetEntry("stutter_windows.csv") == null || archive.GetEntry("process_samples.csv") == null)
                 throw new InvalidOperationException("Report packaging failed");
         }
+        if (!File.ReadAllText(Path.Combine(reportFolder, "report.txt")).Contains("进程采样已筛选 · 规则 v1"))
+            throw new InvalidOperationException("Report did not include the process selection rule version");
         if (File.ReadLines(Path.Combine(reportFolder, "process_index.csv")).Skip(1).Count() < 10
             || !File.ReadLines(Path.Combine(reportFolder, "cpu_cores.csv")).Skip(1).Any()
             || !File.ReadLines(Path.Combine(reportFolder, "devices.csv")).Skip(1).Any()
@@ -846,7 +848,7 @@ sealed class MonitorWindow : Form
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
             + "\n" + findGameTiming + "\n" + traceCleanupCheck + "\nPID " + live.GamePid
             + "\nReport size includes both archives and raw files: PASS"
-            + "\nTop-N ranking, metric floors, mandatory samples, and ten-batch hold: PASS"
+            + "\nTop-N ranking, metric floors, mandatory samples, ten-batch hold and report version: PASS"
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
