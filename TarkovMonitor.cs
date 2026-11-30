@@ -272,9 +272,10 @@ sealed class MonitorWindow : Form
         layout.Controls.Add(hardware, 0, 5);
         activity.Anchor = AnchorStyles.Left;
         layout.Controls.Add(activity, 0, 6);
-        var footerRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+        var footerRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = new Padding(0) };
         footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 174));
+        footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
         footer.AutoSize = false;
         footer.AutoEllipsis = true;
         footer.Dock = DockStyle.Fill;
@@ -282,6 +283,23 @@ sealed class MonitorWindow : Form
         reportSize.Anchor = AnchorStyles.Right;
         footerRow.Controls.Add(footer, 0, 0);
         footerRow.Controls.Add(reportSize, 1, 0);
+        var diagnostics = Style.Button("查看诊断", 88);
+        diagnostics.Dock = DockStyle.Fill;
+        diagnostics.Margin = new Padding(4, 0, 0, 0);
+        diagnostics.Click += async (sender, args) => {
+            if (latest == null || saving || exportTask != null) return;
+            string source = latest;
+            string output = Path.Combine(source, TarkovDiagnostics.FileName);
+            diagnostics.Enabled = false;
+            try
+            {
+                await Task.Run(() => TarkovDiagnostics.Write(source, output));
+                if (!IsDisposed) Process.Start(new ProcessStartInfo(output) { UseShellExecute = true });
+            }
+            catch (Exception error) { if (!IsDisposed) ShowProblem(error); }
+            finally { if (!IsDisposed) diagnostics.Enabled = true; }
+        };
+        footerRow.Controls.Add(diagnostics, 2, 0);
         layout.Controls.Add(footerRow, 0, 7);
 
         start.Click += (sender, args) => {
@@ -590,6 +608,8 @@ sealed class MonitorWindow : Form
 
     private static void Archive(string source, string path)
     {
+        try { TarkovDiagnostics.Write(source, Path.Combine(source, TarkovDiagnostics.FileName)); }
+        catch (Exception error) { Trace.WriteLine("Diagnostics unavailable: " + error.GetType().Name); }
         string staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -751,7 +771,8 @@ sealed class MonitorWindow : Form
         Archive(reportFolder, zip);
         using (var archive = ZipFile.OpenRead(zip))
         {
-            if (archive.Entries.Count != 11 || archive.GetEntry("markers.csv") == null || archive.GetEntry("frames.csv") == null
+            if (archive.Entries.Count != 12 || archive.GetEntry(TarkovDiagnostics.FileName) == null
+                || archive.GetEntry("markers.csv") == null || archive.GetEntry("frames.csv") == null
                 || archive.GetEntry("stutter_windows.csv") == null || archive.GetEntry("process_samples.csv") == null)
                 throw new InvalidOperationException("Report packaging failed");
         }
@@ -928,6 +949,11 @@ static class TarkovProgram
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--diagnose")
+        {
+            try { TarkovDiagnostics.Write(args[1], args[2]); return 0; }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+        }
         if (args.Length == 1 && args[0] == "--self-test-job-child")
         {
             System.Threading.Thread.Sleep(30000);

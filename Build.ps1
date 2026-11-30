@@ -22,14 +22,15 @@ $sources = @(
     'TarkovProcessAudit.cs',
     'TarkovGameWatch.cs',
     'TarkovRecording.cs',
-    'TarkovTraceCleanup.cs'
+    'TarkovTraceCleanup.cs',
+    'TarkovDiagnostics.cs'
 ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $manifest = Join-Path $PSScriptRoot 'TarkovMonitor.manifest'
 $icon = Join-Path $PSScriptRoot 'TarkovMonitor.ico'
 $exe = Join-Path $output 'TarkovMonitor.exe'
 $compilerOptions = @(
-    '/nologo', '/codepage:65001', '/target:winexe', '/platform:x64', '/optimize+',
-    '/r:System.Management.dll', '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
+    '/nologo', '/langversion:5', '/codepage:65001', '/target:winexe', '/platform:x64', '/optimize+',
+    '/r:System.Management.dll', '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', '/r:System.Xml.Linq.dll',
     "/win32manifest:$manifest", "/win32icon:$icon", "/out:$exe"
 )
 & $compiler @compilerOptions @sources
