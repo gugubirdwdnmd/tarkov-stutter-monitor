@@ -340,6 +340,8 @@ sealed class MonitorWindow : Form
     private void Tick()
     {
         if (saving || exportTask != null) return;
+        // Keep the once-per-tick PID lookup with GameWatch on the UI thread, including idle auto-start.
+        // The recording worker receives only the selected PID and owns the hardware and disk work.
         int pid = findGame();
         if (recording == null)
         {
@@ -584,6 +586,7 @@ sealed class MonitorWindow : Form
     public static void Test(string folder)
     {
         Directory.CreateDirectory(folder);
+        string findGameTiming = MeasureFindGame();
         var mutableSample = new Sample { Gpu = 17, GpuState = "P2" };
         var displayCopy = new DisplaySample(mutableSample);
         mutableSample.Gpu = 99;
@@ -760,10 +763,29 @@ sealed class MonitorWindow : Form
         }
         File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
             + "\nFrame enqueue during blocked flush, row ordering, force-killed Job Object owner: PASS"
-            + "\nImmutable UI sample, worker snapshot and marker publication: PASS\nPID " + live.GamePid
+            + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
+            + "\n" + findGameTiming + "\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
+    }
+
+    private static string MeasureFindGame()
+    {
+        var elapsed = new double[20];
+        var clock = new Stopwatch();
+        for (int i = 0; i < elapsed.Length; i++)
+        {
+            clock.Restart();
+            Session.FindGame();
+            clock.Stop();
+            elapsed[i] = clock.Elapsed.TotalMilliseconds;
+        }
+        Array.Sort(elapsed);
+        if (Session.FindGame("TarkovMissing-" + Guid.NewGuid().ToString("N")) != 0)
+            throw new InvalidOperationException("FindGame matched an unrelated process");
+        return "FindGame on STA thread (20 calls): median " + Sample.N((elapsed[9] + elapsed[10]) / 2)
+            + " ms, p95 " + Sample.N(elapsed[18]) + " ms, max " + Sample.N(elapsed[19]) + " ms";
     }
 }
 
