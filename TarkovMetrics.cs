@@ -676,6 +676,7 @@ sealed class Session : IDisposable
             "NVIDIA GPU  " + (gpuReading == null ? "" : gpuReading.Name + " · 驱动 " + gpuReading.Driver),
             gpu == null ? "" : "NVIDIA 设备列表  " + gpu.Inventory,
             gpu == null ? "" : "NVIDIA 实际采集索引  " + gpu.UsedIndex,
+            audit == null ? "" : "游戏 PID 的 GPU Engine LUID  " + audit.GameGpuSummary,
             gpu == null ? "" : "GPU 采集  " + gpu.Diagnostic,
             "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe",
             "采样程序 PID  " + Process.GetCurrentProcess().Id + " / PresentMon " + presentPid + " / NVIDIA CLI " + (gpu == null ? 0 : gpu.Pid),

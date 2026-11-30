@@ -31,7 +31,7 @@ sealed class PdhBatch : IDisposable
     }
     public bool Collect() { return query != IntPtr.Zero && PdhCollectQueryData(query) == 0; }
 
-    public Dictionary<string, double> Array(IntPtr counter, bool uncapped = false)
+    public Dictionary<string, double> Array(IntPtr counter, bool uncapped = false, Action<string> observeInstance = null)
     {
         var result = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         if (counter == IntPtr.Zero) return result;
@@ -53,8 +53,12 @@ sealed class PdhBatch : IDisposable
         for (int i = 0; i < count; i++)
         {
             var item = (FormattedItem)Marshal.PtrToStructure(IntPtr.Add(buffer, i * ItemSize), typeof(FormattedItem));
-            if (item.Name != IntPtr.Zero && item.Status <= 1 && !double.IsNaN(item.Value) && !double.IsInfinity(item.Value))
-                result[Marshal.PtrToStringUni(item.Name)] = Math.Max(0, item.Value);
+            if (item.Name == IntPtr.Zero) continue;
+            bool valid = item.Status <= 1 && !double.IsNaN(item.Value) && !double.IsInfinity(item.Value);
+            if (!valid && observeInstance == null) continue;
+            string name = Marshal.PtrToStringUni(item.Name);
+            if (observeInstance != null) observeInstance(name);
+            if (valid) result[name] = Math.Max(0, item.Value);
         }
         return result;
     }
@@ -82,6 +86,7 @@ sealed class ProcessAudit : IDisposable
     private const double CpuFloor = 6, IoFloor = .1, GpuFloor = 2, CommitFloor = 256, FaultFloor = 150;
     private readonly string target;
     private readonly SelectionHold selectionHold = new SelectionHold();
+    private readonly GameGpuEngines gameGpuEngines = new GameGpuEngines();
     private sealed class Series
     {
         private readonly Queue<Entry> samples = new Queue<Entry>();
@@ -104,7 +109,9 @@ sealed class ProcessAudit : IDisposable
     private readonly Dictionary<int, Series> histories = new Dictionary<int, Series>();
     private int gpuBatches;
     private volatile string status = "正在等候进程采样";
+    private volatile string gameGpuSummary = "无记录";
     public string Status { get { return status; } }
+    public string GameGpuSummary { get { return gameGpuSummary; } }
     public string Performance
     {
         get
@@ -225,7 +232,13 @@ sealed class ProcessAudit : IDisposable
         var commit = counters.Array(memory);
         var faultsAll = counters.Array(faults);
         var ages = counters.Array(processAge);
-        var gpuAll = PerPid(counters.Array(gpu), false);
+        var gamePids = new HashSet<int>(ids.Where(entry => entry.Value > 0
+            && IsGameName(ProcessName(entry.Key, (int)entry.Value), target)).Select(entry => (int)entry.Value));
+        bool newLuid = false;
+        Action<string> observeGpu = null;
+        if (gamePids.Count > 0) observeGpu = name => { newLuid |= gameGpuEngines.Observe(name, gamePids); };
+        var gpuAll = PerPid(counters.Array(gpu, false, observeGpu), false);
+        if (newLuid) gameGpuSummary = gameGpuEngines.Describe();
         var gpuRam = PerPid(counters.Array(gpuMemory), true);
         var current = new Dictionary<int, Entry>();
         gpuCount = 0;
@@ -233,9 +246,7 @@ sealed class ProcessAudit : IDisposable
         {
             int pid = (int)item.Value;
             if (pid <= 0 || item.Key == "_Total" || current.ContainsKey(pid)) continue;
-            string name = item.Key;
-            string suffix = ":" + pid;
-            if (name.EndsWith(suffix, StringComparison.Ordinal)) name = name.Substring(0, name.Length - suffix.Length);
+            string name = ProcessName(item.Key, pid);
             Entry old;
             double? age = Value(ages, item.Key);
             bool continuing = previous.TryGetValue(pid, out old) && old.Name == name
@@ -278,6 +289,12 @@ sealed class ProcessAudit : IDisposable
         status = count == 0 ? "进程计数器暂不可用" :
             "进程 " + count + (busiest == null ? "" : "  ·  CPU " + busiest.Name + " " + F(busiest.Cpu / Environment.ProcessorCount) + "%")
             + (io == null ? "" : "  ·  I/O " + io.Name + " " + F(io.Io) + " MiB/s");
+    }
+
+    private static string ProcessName(string instance, int pid)
+    {
+        string suffix = ":" + pid;
+        return instance.EndsWith(suffix, StringComparison.Ordinal) ? instance.Substring(0, instance.Length - suffix.Length) : instance;
     }
 
     private static bool IsGameName(string name, string target)
@@ -383,14 +400,72 @@ sealed class ProcessAudit : IDisposable
         var values = new Dictionary<int, double>();
         foreach (var item in source)
         {
-            if (!item.Key.StartsWith("pid_", StringComparison.OrdinalIgnoreCase)) continue;
-            int end = item.Key.IndexOf('_', 4), pid;
-            if (end < 0 || !int.TryParse(item.Key.Substring(4, end - 4), out pid)) continue;
+            int pid, end;
+            if (!TryGpuPid(item.Key, out pid, out end)) continue;
             double existing;
             values.TryGetValue(pid, out existing);
             values[pid] = sum ? item.Value + existing : Math.Max(item.Value, existing);
         }
         return values;
+    }
+
+    private static bool TryGpuPid(string name, out int pid, out int end)
+    {
+        pid = 0;
+        end = name.StartsWith("pid_", StringComparison.OrdinalIgnoreCase) ? name.IndexOf('_', 4) : -1;
+        return end > 4 && int.TryParse(name.Substring(4, end - 4), NumberStyles.None, CultureInfo.InvariantCulture, out pid);
+    }
+
+    private sealed class GameGpuEngines
+    {
+        private readonly SortedDictionary<int, SortedSet<string>> seen = new SortedDictionary<int, SortedSet<string>>();
+
+        public bool Observe(string instance, HashSet<int> gamePids)
+        {
+            int pid, end;
+            const string label = "_luid_";
+            if (!TryGpuPid(instance, out pid, out end) || !gamePids.Contains(pid)
+                || instance.IndexOf(label, end, StringComparison.OrdinalIgnoreCase) != end) return false;
+
+            int start = end + label.Length;
+            int separator = instance.IndexOf('_', start);
+            if (separator < 0) return false;
+            int tail = instance.IndexOf('_', separator + 1);
+            if (tail < 0) return false;
+            uint high, low;
+            if (!TryHexWord(instance.Substring(start, separator - start), out high)
+                || !TryHexWord(instance.Substring(separator + 1, tail - separator - 1), out low)) return false;
+
+            SortedSet<string> luids;
+            if (!seen.TryGetValue(pid, out luids)) seen.Add(pid, luids = new SortedSet<string>(StringComparer.Ordinal));
+            return luids.Add("0x" + high.ToString("X8") + "_0x" + low.ToString("X8"));
+        }
+
+        private static bool TryHexWord(string value, out uint word)
+        {
+            word = 0;
+            return value.Length > 2 && value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                && uint.TryParse(value.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out word);
+        }
+
+        public string Describe()
+        {
+            return string.Join(" | ", seen.Select(entry => "PID " + entry.Key + "：" + string.Join(", ", entry.Value)));
+        }
+    }
+
+    internal static void TestGpuEngineIdentity()
+    {
+        var engine = new GameGpuEngines();
+        var game = new HashSet<int> { 42, 57 };
+        if (!engine.Observe("pid_42_luid_0x00000000_0x000121fe_phys_0_eng_0_engtype_3d", game)
+            || engine.Observe("pid_42_luid_0x00000000_0x000121FE_phys_0_eng_10_engtype_copy", game)
+            || !engine.Observe("pid_42_luid_0x00000000_0x00012000_phys_0_eng_2_engtype_3d", game)
+            || !engine.Observe("pid_57_luid_0x00000000_0x000121fe_phys_0_eng_0_engtype_3d", game)
+            || engine.Observe("pid_99_luid_0x00000000_0x00012999_phys_0_eng_0_engtype_3d", game)
+            || engine.Observe("pid_57_luid_0x00000000_broken_phys_0_eng_0_engtype_3d", game)
+            || engine.Describe() != "PID 42：0x00000000_0x00012000, 0x00000000_0x000121FE | PID 57：0x00000000_0x000121FE")
+            throw new InvalidOperationException("Game GPU Engine LUID grouping, deduplication or PID filtering failed");
     }
 
     private void ReadDevices(string prefix)

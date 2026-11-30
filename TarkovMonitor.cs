@@ -677,6 +677,7 @@ sealed class MonitorWindow : Form
         NvidiaCapture.TestRetryPolicy();
         NvidiaCapture.TestInventory(Application.ExecutablePath);
         ProcessAudit.TestSelection();
+        ProcessAudit.TestGpuEngineIdentity();
         FrameOutput.Test();
         Session.TestFrameDrainOnStop(Path.Combine(folder, "frame-drain"));
         TarkovProgram.TestJobCleanup(folder);
@@ -759,6 +760,8 @@ sealed class MonitorWindow : Form
             throw new InvalidOperationException("Report did not include the process selection rule version");
         if (!reportContents.Contains("NVIDIA 设备列表") || !reportContents.Contains("NVIDIA 实际采集索引"))
             throw new InvalidOperationException("Report did not include NVIDIA inventory and monitored index");
+        if (!reportContents.Contains("游戏 PID 的 GPU Engine LUID"))
+            throw new InvalidOperationException("Report did not include the game GPU Engine LUID summary");
         if (File.ReadLines(Path.Combine(reportFolder, "process_index.csv")).Skip(1).Count() < 10
             || !File.ReadLines(Path.Combine(reportFolder, "cpu_cores.csv")).Skip(1).Any()
             || !File.ReadLines(Path.Combine(reportFolder, "devices.csv")).Skip(1).Any()
@@ -854,6 +857,7 @@ sealed class MonitorWindow : Form
             + "\nReport size includes both archives and raw files: PASS"
             + "\nTop-N ranking, metric floors, mandatory samples, ten-batch hold and report version: PASS"
             + "\nNVIDIA inventory parsing, timeout and report fields: PASS"
+            + "\nGPU Engine game PID / LUID grouping and report field: PASS"
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
