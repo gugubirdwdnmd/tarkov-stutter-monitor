@@ -675,6 +675,7 @@ sealed class MonitorWindow : Form
         if (!WaitForShutdownSave(unfinishedSave.Task, 30))
             throw new InvalidOperationException("Shutdown did not recognize completed save");
         NvidiaCapture.TestRetryPolicy();
+        ProcessAudit.TestSelection();
         FrameOutput.Test();
         Session.TestFrameDrainOnStop(Path.Combine(folder, "frame-drain"));
         TarkovProgram.TestJobCleanup(folder);
@@ -845,6 +846,7 @@ sealed class MonitorWindow : Form
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
             + "\n" + findGameTiming + "\n" + traceCleanupCheck + "\nPID " + live.GamePid
             + "\nReport size includes both archives and raw files: PASS"
+            + "\nTop-N ranking, metric floors, and mandatory samples: PASS"
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);

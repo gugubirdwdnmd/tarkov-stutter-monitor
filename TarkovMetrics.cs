@@ -493,7 +493,7 @@ sealed class Session : IDisposable
             stutters = Open("stutter_windows.csv", StutterWindow.Header);
             metrics = new Metrics();
             temperatures = new CpuTemperatures();
-            audit = new ProcessAudit(Folder, At, Seconds);
+            audit = new ProcessAudit(Folder, At, Seconds, target);
             WriteInfo("正在录制");
             try
             {

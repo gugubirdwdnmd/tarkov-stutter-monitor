@@ -71,10 +71,14 @@ sealed class ProcessAudit : IDisposable
     {
         public int Id, Pid;
         public string Name;
+        public bool Game, Spike;
         public double? Cpu, Read, Write, Gpu, Private, Faults, GpuMemory, Working, Age;
         public double? Io { get { return !Read.HasValue && !Write.HasValue ? null : (double?)((Read ?? 0) + (Write ?? 0)); } }
     }
 
+    private const int TopPerMetric = 8;
+    private const double CpuFloor = 6, IoFloor = .1, GpuFloor = 2, CommitFloor = 256, FaultFloor = 150;
+    private readonly string target;
     private sealed class Series
     {
         private readonly Queue<Entry> samples = new Queue<Entry>();
@@ -108,10 +112,11 @@ sealed class ProcessAudit : IDisposable
     }
     public readonly string CounterSet;
 
-    public ProcessAudit(string folder, Func<long, DateTimeOffset> timestamp, Func<long, double> seconds)
+    public ProcessAudit(string folder, Func<long, DateTimeOffset> timestamp, Func<long, double> seconds, string target)
     {
         this.timestamp = timestamp;
         this.seconds = seconds;
+        this.target = target;
         try
         {
             IntPtr modern = counters.Add(@"\Process V2(*)\Process ID");
@@ -222,7 +227,8 @@ sealed class ProcessAudit : IDisposable
             bool continuing = previous.TryGetValue(pid, out old) && old.Name == name
                 && !(age < old.Age - .25);
             var row = new Entry { Pid = pid, Id = continuing ? old.Id : ++nextId, Name = name,
-                Working = Value(ram, item.Key) / 1048576, Private = Value(commit, item.Key) / 1048576, Age = age };
+                Working = Value(ram, item.Key) / 1048576, Private = Value(commit, item.Key) / 1048576, Age = age,
+                Game = IsGameName(name, target) };
             double val;
             row.Gpu = gpuAll.TryGetValue(pid, out val) ? (double?)val : null;
             row.GpuMemory = gpuRam.TryGetValue(pid, out val) ? (double?)(val / 1048576) : null;
@@ -236,9 +242,14 @@ sealed class ProcessAudit : IDisposable
             }
             else index.WriteLine(row.Id + "," + pid + "," + Quote(name) + "," + prefix.TrimEnd(','));
             current.Add(pid, row);
+            row.Spike = IdentifySpikes(prefix, row);
+        }
+        HashSet<int> selected = SelectProcesses(current.Values);
+        foreach (Entry row in current.Values)
+        {
+            if (!selected.Contains(row.Id)) continue;
             rows.WriteLine(prefix + string.Join(",", row.Id.ToString(), F(row.Cpu), F(row.Cpu / Environment.ProcessorCount),
                 F(row.Working), F(row.Private), F(row.Read), F(row.Write), F(row.Faults), F(row.Gpu), F(row.GpuMemory)));
-            IdentifySpikes(prefix, row);
         }
         foreach (Entry entry in previous.Values)
         {
@@ -254,27 +265,74 @@ sealed class ProcessAudit : IDisposable
             + (io == null ? "" : "  ·  I/O " + io.Name + " " + F(io.Io) + " MiB/s");
     }
 
-    private void IdentifySpikes(string prefix, Entry row)
+    private static bool IsGameName(string name, string target)
+    {
+        int marker = name.LastIndexOf('#'), ordinal;
+        if (marker >= 0 && int.TryParse(name.Substring(marker + 1), NumberStyles.None, CultureInfo.InvariantCulture, out ordinal))
+            name = name.Substring(0, marker);
+        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0, name.Length - 4);
+        return string.Equals(name, target, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static HashSet<int> SelectProcesses(IEnumerable<Entry> entries)
+    {
+        var keep = new HashSet<int>(entries.Where(row => row.Game || row.Spike).Select(row => row.Id));
+        AddTop(keep, entries, row => row.Cpu, CpuFloor);
+        AddTop(keep, entries, row => row.Io, IoFloor);
+        AddTop(keep, entries, row => row.Gpu, GpuFloor);
+        AddTop(keep, entries, row => row.Private, CommitFloor);
+        AddTop(keep, entries, row => row.Faults, FaultFloor);
+        return keep;
+    }
+
+    private static void AddTop(HashSet<int> keep, IEnumerable<Entry> entries, Func<Entry, double?> metric, double floor)
+    {
+        foreach (int id in entries.Select(row => new { row.Id, Value = metric(row) })
+            .Where(row => row.Value >= floor).OrderByDescending(row => row.Value).ThenBy(row => row.Id)
+            .Take(TopPerMetric).Select(row => row.Id))
+            keep.Add(id);
+    }
+
+    internal static void TestSelection()
+    {
+        var entries = Enumerable.Range(1, 9).Reverse().Select(id => new Entry { Id = id, Cpu = CpuFloor }).ToList();
+        entries.AddRange(new[] { new Entry { Id = 11, Game = true }, new Entry { Id = 12, Spike = true },
+            new Entry { Id = 13, Read = .06, Write = .04 }, new Entry { Id = 14, Gpu = GpuFloor },
+            new Entry { Id = 15, Private = CommitFloor }, new Entry { Id = 16, Faults = FaultFloor },
+            new Entry { Id = 17, Cpu = CpuFloor - .01 } });
+        if (!SelectProcesses(entries).SetEquals(Enumerable.Range(1, 8).Concat(Enumerable.Range(11, 6)))
+            || !IsGameName("EscapeFromTarkov.EXE#1", Session.Game)
+            || IsGameName("EscapeFromTarkovLauncher", Session.Game))
+            throw new InvalidOperationException("Top-N, thresholds, ties, or mandatory process selection failed");
+    }
+
+    private bool IdentifySpikes(string prefix, Entry row)
     {
         Series history;
         if (!histories.TryGetValue(row.Id, out history)) histories.Add(row.Id, history = new Series());
+        bool found = false;
         if (history.Count >= 3)
         {
             string identity = prefix + row.Id + "," + row.Pid + "," + Quote(row.Name) + ",";
-            Spike(identity, "cpu_pct_one_core", row.Cpu, history.Avg(sample => sample.Cpu), 18);
-            Spike(identity, "process_io_mib_s", row.Io, history.Avg(sample => sample.Io), 6);
-            Spike(identity, "gpu_engine_pct", row.Gpu, history.Avg(sample => sample.Gpu ?? 0), 15);
-            Spike(identity, "private_commit_mib", row.Private, history.Avg(sample => sample.Private), 64);
-            Spike(identity, "page_faults_s", row.Faults, history.Avg(sample => sample.Faults), 200);
+            found |= Spike(identity, "cpu_pct_one_core", row.Cpu, history.Avg(sample => sample.Cpu), 18);
+            found |= Spike(identity, "process_io_mib_s", row.Io, history.Avg(sample => sample.Io), 6);
+            found |= Spike(identity, "gpu_engine_pct", row.Gpu, history.Avg(sample => sample.Gpu ?? 0), 15);
+            found |= Spike(identity, "private_commit_mib", row.Private, history.Avg(sample => sample.Private), 64);
+            found |= Spike(identity, "page_faults_s", row.Faults, history.Avg(sample => sample.Faults), 200);
         }
         history.Add(row);
+        return found;
     }
 
-    private void Spike(string identity, string metric, double? observed, double? baseline, double floor)
+    private bool Spike(string identity, string metric, double? observed, double? baseline, double floor)
     {
         double? delta = observed - baseline;
         if (delta >= floor && delta >= baseline * .30)
+        {
             spikes.WriteLine(identity + metric + "," + F(observed) + "," + F(baseline) + "," + F(delta));
+            return true;
+        }
+        return false;
     }
 
     private static Dictionary<int, double> PerPid(Dictionary<string, double> source, bool sum)
