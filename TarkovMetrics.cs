@@ -287,15 +287,16 @@ sealed class Session : IDisposable
     private readonly FrameReader parser = new FrameReader();
     private readonly StreamWriter samples, frames, marks, stutters;
     private readonly string traceName = "TarkovMonitor-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
-    private readonly Feed present, gpu;
-    private GpuReading gpuLast;
+    private readonly Feed present;
+    private readonly NvidiaCapture gpu;
     private long lastFrame;
     private long frameCount;
+    private long frameCallbackErrors;
     private long lastMarkerQpc;
     private long captureEnd = long.MaxValue;
-    private int presentPid, gpuPid;
+    private int presentPid;
     private readonly string presentError;
-    private volatile Exception frameError;
+    private volatile IOException frameError;
     private bool disposed;
     public int Marks { get; private set; }
     public int AutomaticMarks { get; private set; }
@@ -303,6 +304,7 @@ sealed class Session : IDisposable
     public int Samples { get; private set; }
     public TimeSpan Elapsed { get { return TimeSpan.FromSeconds(Seconds(Math.Min(Stopwatch.GetTimestamp(), Interlocked.Read(ref captureEnd)))); } }
     public string ProcessStatus { get { return audit == null ? "等待进程采样" : audit.Status; } }
+    public string GpuStatus { get { return gpu == null ? "GPU 采集不可用" : gpu.Status; } }
 
     public Session(string root, string target = Game)
     {
@@ -327,19 +329,7 @@ sealed class Session : IDisposable
                 presentPid = present.Process.Id;
             }
             catch (Exception problem) { presentError = problem.Message; }
-            string nvidia = NvidiaTool();
-            if (nvidia != null)
-            {
-                try
-                {
-                    gpu = Feed.Start(nvidia, "-i 0 --query-gpu=name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total"
-                        + ",temperature.gpu,temperature.memory,clocks.gr,clocks.mem,power.draw,power.limit,pstate"
-                        + ",clocks_event_reasons.active,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.sw_power_cap,fan.speed"
-                        + " --format=csv,noheader,nounits -l 1", AcceptGpu);
-                    gpuPid = gpu.Process.Id;
-                }
-                catch (Win32Exception) { }
-            }
+            gpu = new NvidiaCapture(NvidiaTool());
         }
         catch { Dispose(); throw; }
     }
@@ -364,30 +354,26 @@ sealed class Session : IDisposable
 
     private void AcceptFrame(string text)
     {
-        Frame frame = parser.Parse(text);
-        if (frame == null || frame.Qpc < baseline || frame.Qpc > Stopwatch.GetTimestamp() + Stopwatch.Frequency)
-            return;
-        lock (gate)
+        try
         {
-            if (frameError != null || frame.Qpc > Interlocked.Read(ref captureEnd)) return;
-            try
+            if (frameError != null) return;
+            Frame frame = parser.Parse(text);
+            if (frame == null || frame.Qpc < baseline || frame.Qpc > Stopwatch.GetTimestamp() + Stopwatch.Frequency)
+                return;
+            lock (gate)
             {
+                if (frame.Qpc > Interlocked.Read(ref captureEnd)) return;
                 frames.WriteLine(string.Join(",", At(frame.Qpc).ToString("o"), Sample.N(Seconds(frame.Qpc)),
                     frame.Pid.ToString(), frame.Chain, Sample.N(frame.Ms), Sample.N(frame.GpuActive),
                     Sample.N(frame.Display), Sample.Bool(frame.Dropped)));
+                frameCount++;
                 recent.Add(frame);
                 foreach (var window in windows) window.Add(frame);
-                frameCount++;
                 lastFrame = Math.Max(lastFrame, frame.Qpc);
             }
-            catch (IOException error) { frameError = error; }
         }
-    }
-
-    private void AcceptGpu(string text)
-    {
-        var reading = GpuReading.ParseNvidia(text, Stopwatch.GetTimestamp());
-        if (reading != null) lock (gate) gpuLast = reading;
+        catch (IOException error) { frameError = error; }
+        catch (Exception) { Interlocked.Increment(ref frameCallbackErrors); }
     }
 
     public string FrameStatus(int pid)
@@ -424,12 +410,13 @@ sealed class Session : IDisposable
         result.Seconds = Seconds(now);
         result.PowerLine = System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus.ToString();
         temperatures.CopyTo(result, now);
+        GpuReading gpuReading = gpu.Last;
+        if (gpuReading != null && now - gpuReading.Qpc < 3 * Stopwatch.Frequency) gpuReading.CopyTo(result);
         lock (gate)
         {
-            if (frameError != null) throw new IOException("无法写入帧时间记录。", frameError);
+            if (frameError != null) throw new IOException("逐帧采集异常，本次录制将保存并停止。", frameError);
             recent.RemoveAll(frame => frame.Qpc < now - (StutterWindow.Before + 2) * Stopwatch.Frequency);
             FrameReader.Summarize(result, recent.Where(frame => frame.Qpc >= now - 2 * Stopwatch.Frequency), pid);
-            if (gpuLast != null && now - gpuLast.Qpc < 3 * Stopwatch.Frequency) gpuLast.CopyTo(result);
             recentSamples.Add(result);
             recentSamples.RemoveAll(sample => result.Seconds - sample.Seconds > StutterWindow.Radius + 2);
             foreach (var window in windows) window.Add(result);
@@ -495,14 +482,16 @@ sealed class Session : IDisposable
 
     private void WriteInfo(string state)
     {
+        GpuReading gpuReading = gpu == null ? null : gpu.Last;
         File.WriteAllText(Path.Combine(Folder, "report.txt"), string.Join(Environment.NewLine, new[] {
             "塔科夫卡顿记录器 1.2", "状态  " + state, "开始  " + start.ToString("o"),
             "记录时长（秒）  " + Sample.N(Elapsed.TotalSeconds), "硬件采样数  " + Samples,
             "手动卡顿标记  " + Marks, "自动长帧标记  " + AutomaticMarks,
             "单帧记录数  " + frameCount, "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
-            "NVIDIA GPU  " + (gpuLast == null ? "" : gpuLast.Name + " · 驱动 " + gpuLast.Driver),
+            "NVIDIA GPU  " + (gpuReading == null ? "" : gpuReading.Name + " · 驱动 " + gpuReading.Driver),
+            gpu == null ? "" : "GPU 采集  " + gpu.Diagnostic,
             "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe",
-            "采样程序 PID  " + Process.GetCurrentProcess().Id + " / PresentMon " + presentPid + " / NVIDIA CLI " + gpuPid,
+            "采样程序 PID  " + Process.GetCurrentProcess().Id + " / PresentMon " + presentPid + " / NVIDIA CLI " + (gpu == null ? 0 : gpu.Pid),
             audit == null ? "" : "Windows 进程计数器  " + audit.CounterSet + " · " + audit.Performance,
             "单帧数据见 frames.csv。以 QueryPerformanceCounter 将帧、硬件采样、手动标记对齐。",
             "帧时间指同一交换链相邻两次 Present 的间隔。实时 FPS/P99 取最近约两秒中记录最多的交换链。",
@@ -520,6 +509,9 @@ sealed class Session : IDisposable
             "硬件约每秒抽样。GPU / 显存是第一张 NVIDIA 显卡的全卡值。磁盘值为整机物理盘汇总。",
             "CSV 空值表示未获取指标。磁盘与 CPU 抽样可能无法捕捉短于一秒的瞬时波动。",
             "PresentMon " + (present == null ? presentError ?? "未启动" : present.ErrorLine),
+            "非 I/O 帧回调异常次数  " + Interlocked.Read(ref frameCallbackErrors),
+            frameError == null ? "" : "帧写入异常  " + frameError.GetType().Name,
+            temperatures == null || temperatures.LastError == null ? "" : "CPU 温度采样异常  " + temperatures.LastError,
             "未采集游戏画面、聊天、账号、键鼠输入或游戏服务器数据。" }), new UTF8Encoding(true));
     }
 

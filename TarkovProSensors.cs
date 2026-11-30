@@ -17,6 +17,8 @@ sealed class CpuTemperatures : IDisposable
     private readonly Timer timer;
     private int sampling;
     private volatile Reading last;
+    private volatile string lastError;
+    public string LastError { get { return lastError; } }
 
     public CpuTemperatures()
     {
@@ -49,6 +51,12 @@ sealed class CpuTemperatures : IDisposable
             value.Power = provider.Power;
             value.Qpc = Stopwatch.GetTimestamp();
             last = value;
+            lastError = null;
+        }
+        catch (Exception error)
+        {
+            last = null;
+            lastError = error.GetType().Name;
         }
         finally { Volatile.Write(ref sampling, 0); }
     }
@@ -147,9 +155,20 @@ sealed class GpuReading
         Power, PowerLimit, Fan;
     public bool? ThermalCap, PowerCap;
 
-    public static GpuReading ParseNvidia(string line, long qpc)
+    public static GpuReading ParseNvidia(string line, long qpc, bool basic = false)
     {
         string[] fields = line.Split(',').Select(field => field.Trim()).ToArray();
+        if (basic)
+        {
+            if (fields.Length != 8) return null;
+            var reading = new GpuReading {
+                Qpc = qpc, Name = fields[0], Driver = fields[1], Load = Sample.Parse(fields[2]),
+                Vram = Sample.Parse(fields[3]), TotalVram = Sample.Parse(fields[4]),
+                Temp = Sample.Parse(fields[5]), Graphics = Sample.Parse(fields[6]), Power = Sample.Parse(fields[7]),
+                State = "", ClockReasons = ""
+            };
+            return reading.HasMeasurements ? reading : null;
+        }
         if (fields.Length != 17) return null;
         var value = new GpuReading { Qpc = qpc, Name = fields[0], Driver = fields[1], Load = Sample.Parse(fields[2]),
             ControllerLoad = Sample.Parse(fields[3]), Vram = Sample.Parse(fields[4]), TotalVram = Sample.Parse(fields[5]),
@@ -160,7 +179,12 @@ sealed class GpuReading
             Fan = Sample.Parse(fields[16]) };
         value.ThermalCap = Flag(fields[14], 0x60, value.ClockReasons);
         value.PowerCap = Flag(fields[15], 0x84, value.ClockReasons);
-        return value.Load.HasValue || value.Temp.HasValue ? value : null;
+        return value.HasMeasurements ? value : null;
+    }
+
+    private bool HasMeasurements
+    {
+        get { return Load.HasValue || Temp.HasValue || Vram.HasValue || Graphics.HasValue || Power.HasValue; }
     }
 
     private static bool? Flag(string field, uint mask, string hex)
@@ -179,5 +203,132 @@ sealed class GpuReading
         sample.GpuController = ControllerLoad; sample.VramTemp = VramTemp; sample.GpuMemoryClock = Memory;
         sample.GpuPowerLimit = PowerLimit; sample.GpuState = State; sample.GpuClockReasons = ClockReasons;
         sample.GpuFan = Fan; sample.GpuThermalCap = ThermalCap; sample.GpuPowerCap = PowerCap;
+    }
+}
+
+sealed class NvidiaCapture : IDisposable
+{
+    private enum AttemptEnd { Stopped, Exited, TimedOut, Failed }
+    private const int FirstReadingTimeoutSeconds = 18;
+    private const int ReadingGapTimeoutSeconds = 8;
+    private const string ExtendedFields = "name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total"
+        + ",temperature.gpu,temperature.memory,clocks.gr,clocks.mem,power.draw,power.limit,pstate"
+        + ",clocks_event_reasons.active,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.sw_power_cap,fan.speed";
+    private const string BasicFields = "name,driver_version,utilization.gpu,memory.used,memory.total,temperature.gpu,clocks.gr,power.draw";
+    private readonly ManualResetEvent stop = new ManualResetEvent(false);
+    private readonly Thread worker;
+    private volatile GpuReading last;
+    private volatile string status = "GPU 采集初始化";
+    private volatile string extendedError, basicError;
+    private int pid;
+
+    public GpuReading Last { get { return last; } }
+    public string Status { get { return status; } }
+    public int Pid { get { return Volatile.Read(ref pid); } }
+    public string Diagnostic
+    {
+        get { return string.Join(" · ", new[] { status, extendedError, basicError }.Where(value => !string.IsNullOrEmpty(value))); }
+    }
+
+    public NvidiaCapture(string path)
+    {
+        if (path == null)
+        {
+            status = "GPU 采集不可用";
+            basicError = "未找到 nvidia-smi";
+            return;
+        }
+        worker = new Thread(() => Run(path)) { IsBackground = true, Name = "NVIDIA telemetry" };
+        worker.Start();
+    }
+
+    private void Run(string path)
+    {
+        bool basic = false;
+        bool extendedHasReadings = false;
+        int retryMs = 1000;
+        while (!stop.WaitOne(0))
+        {
+            GpuReading before = last;
+            string error;
+            AttemptEnd end = Collect(path, basic, out error);
+            if (end == AttemptEnd.Stopped || stop.WaitOne(0)) return;
+            bool received = !ReferenceEquals(last, before);
+            if (basic) basicError = error;
+            else
+            {
+                extendedError = error;
+                extendedHasReadings |= received;
+                if (!extendedHasReadings && end == AttemptEnd.Exited)
+                {
+                    basic = true;
+                    status = "GPU 切换基础模式";
+                    retryMs = 1000;
+                    continue;
+                }
+            }
+
+            status = received || end == AttemptEnd.TimedOut ? "GPU 正在重试" : "GPU 采集不可用";
+            if (received) retryMs = 1000;
+            if (stop.WaitOne(retryMs)) return;
+            retryMs = Math.Min(retryMs * 2, 10000);
+        }
+    }
+
+    private AttemptEnd Collect(string path, bool basic, out string error)
+    {
+        long start = Stopwatch.GetTimestamp();
+        GpuReading before = last;
+        error = null;
+        try
+        {
+            using (Feed feed = Feed.Start(path, "-i 0 --query-gpu=" + (basic ? BasicFields : ExtendedFields)
+                + " --format=csv,noheader,nounits -l 1", line => AcceptReading(line, basic)))
+            {
+                Volatile.Write(ref pid, feed.Process.Id);
+                while (!stop.WaitOne(250))
+                {
+                    if (feed.Process.HasExited)
+                    {
+                        error = "nvidia-smi 退出码 " + feed.Process.ExitCode;
+                        return AttemptEnd.Exited;
+                    }
+                    GpuReading reading = last;
+                    bool received = reading != null && !ReferenceEquals(reading, before);
+                    long updated = received ? reading.Qpc : start;
+                    int timeout = received ? ReadingGapTimeoutSeconds : FirstReadingTimeoutSeconds;
+                    if (Stopwatch.GetTimestamp() - updated >= timeout * Stopwatch.Frequency)
+                    {
+                        error = received ? "nvidia-smi 读数中断" : "nvidia-smi 首次读数超时";
+                        return AttemptEnd.TimedOut;
+                    }
+                }
+                return AttemptEnd.Stopped;
+            }
+        }
+        catch (Exception failure)
+        {
+            error = "nvidia-smi " + failure.GetType().Name;
+            return AttemptEnd.Failed;
+        }
+    }
+
+    private void AcceptReading(string line, bool basic)
+    {
+        try
+        {
+            GpuReading reading = GpuReading.ParseNvidia(line, Stopwatch.GetTimestamp(), basic);
+            if (reading == null) return;
+            last = reading;
+            status = basic ? "GPU 基础模式" : "GPU 采集中";
+        }
+        catch (Exception) { /* A failed reading is handled by the timeout. */ }
+    }
+
+    public void Dispose()
+    {
+        stop.Set();
+        if (worker != null) worker.Join();
+        stop.Dispose();
     }
 }

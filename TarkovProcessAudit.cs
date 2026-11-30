@@ -308,8 +308,14 @@ sealed class ProcessAudit : IDisposable
         var errorsIn = counters.Array(netDropIn);
         var errorsOut = counters.Array(netDropOut);
         foreach (string name in inbound.Keys.Union(outbound.Keys))
-            devices.WriteLine(prefix + "network," + Quote(name) + ",,,," + string.Join(",", F(Value(inbound, name) / 1048576),
-                F(Value(outbound, name) / 1048576), F(Value(errorsIn, name)), F(Value(errorsOut, name))));
+            devices.WriteLine(NetworkRow(prefix, name, Value(inbound, name) / 1048576,
+                Value(outbound, name) / 1048576, Value(errorsIn, name), Value(errorsOut, name)));
+    }
+
+    internal static string NetworkRow(string prefix, string name, double? rx, double? tx, double? rxErrors, double? txErrors)
+    {
+        return prefix + string.Join(",", "network", Quote(name), "", "", "",
+            F(rx), F(tx), F(rxErrors), F(txErrors));
     }
 
     private void ReadCores(string prefix)

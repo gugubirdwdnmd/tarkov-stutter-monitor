@@ -156,6 +156,7 @@ sealed class MonitorWindow : Form
     private readonly Button export = Style.Button("导出报告", 102);
     private readonly Button elevate = Style.Button("管理员模式", 112);
     private readonly Label state = Style.Label("", 10, Style.Light);
+    private readonly Label gpuState = Style.Label("", 9, Style.Light);
     private readonly Label footer = Style.Label("", 10, Style.Light);
     private readonly Label activity = Style.Label("", 9, Style.Light);
     private readonly Label[] readings = new Label[10];
@@ -216,12 +217,18 @@ sealed class MonitorWindow : Form
         };
         buttons.Controls.AddRange(new Control[] { start, mark, export, folder, elevate, graphMode });
         layout.Controls.Add(buttons, 0, 1);
-        var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+        var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = new Padding(0) };
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 144));
-        state.Anchor = AnchorStyles.Left;
+        state.AutoSize = false;
+        state.AutoEllipsis = true;
+        state.Dock = DockStyle.Fill;
+        state.TextAlign = ContentAlignment.MiddleLeft;
+        gpuState.Anchor = AnchorStyles.Left;
         statusRow.Controls.Add(state, 0, 0);
-        statusRow.Controls.Add(closeAfterGame, 1, 0);
+        statusRow.Controls.Add(gpuState, 1, 0);
+        statusRow.Controls.Add(closeAfterGame, 2, 0);
         layout.Controls.Add(statusRow, 0, 2);
 
         const int columns = 5;
@@ -365,6 +372,7 @@ sealed class MonitorWindow : Form
             }
             Render(sample);
             state.Text = session.Elapsed.ToString(@"hh\:mm\:ss") + "     " + session.FrameStatus(sample.GamePid);
+            gpuState.Text = session.GpuStatus;
             activity.Text = session.ProcessStatus;
             footer.Text = "手动标记 " + session.Marks + "  ·  自动长帧 " + session.AutomaticMarks + "     ·     " +
                 (hotkey ? "游戏里按 Ctrl + Alt + F9" : "快捷键不可用，可在窗口点「标记卡顿」");
@@ -441,6 +449,7 @@ sealed class MonitorWindow : Form
         session = null;
         start.Enabled = mark.Enabled = false;
         state.Text = "正在停止采集并保存报告…";
+        gpuState.Text = "";
         try
         {
             await Task.Run(() => {
@@ -536,6 +545,15 @@ sealed class MonitorWindow : Form
         if (gpuTest == null || gpuTest.Temp != 74 || gpuTest.Power != 32
             || gpuTest.ThermalCap != true || gpuTest.PowerCap != true || gpuTest.VramTemp.HasValue)
             throw new InvalidOperationException("NVIDIA temperature/clock/power parsing failed");
+        var basicGpu = GpuReading.ParseNvidia("GPU,500.22,50,4000,8000,74,1000,32", marker, true);
+        if (basicGpu == null || basicGpu.Temp != 74 || basicGpu.Power != 32 || basicGpu.Vram != 4000
+            || basicGpu.ThermalCap.HasValue || basicGpu.PowerCap.HasValue)
+            throw new InvalidOperationException("NVIDIA basic output parsing failed");
+        if (GpuReading.ParseNvidia("GPU,500.22,N/A,N/A,N/A,N/A,N/A,N/A", marker, true) != null)
+            throw new InvalidOperationException("Missing NVIDIA data was treated as valid");
+        string network = ProcessAudit.NetworkRow("time,2.5,", "adapter, \"test\"", 1.25, 2.5, 3, 4);
+        if (network != "time,2.5,network,\"adapter, \"\"test\"\"\",,,,1.25,2.5,3,4")
+            throw new InvalidOperationException("Network CSV columns failed");
         string replay = Path.Combine(folder, "presentmon-replay.csv");
         if (File.Exists(replay))
         {
@@ -579,6 +597,14 @@ sealed class MonitorWindow : Form
         using (var window = new MonitorWindow(automationFolder, "TarkovRecorderTestDummy", () => probe, true))
         {
             window.Show();
+            Size defaultSize = window.Size;
+            window.Size = window.MinimumSize;
+            window.gpuState.Text = "GPU 采集不可用";
+            window.PerformLayout();
+            if (window.state.Right > window.gpuState.Left || window.gpuState.Right > window.closeAfterGame.Left)
+                throw new InvalidOperationException("Status labels overlap at minimum window size");
+            window.Size = defaultSize;
+            window.gpuState.Text = "";
             live.Fps = synthetic.Fps;
             live.P99 = synthetic.P99;
             live.Worst = synthetic.Worst;
