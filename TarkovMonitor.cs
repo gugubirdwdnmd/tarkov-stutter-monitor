@@ -160,6 +160,7 @@ sealed class MonitorWindow : Form
     private readonly Label state = Style.Label("", 10, Style.Light);
     private readonly Label gpuState = Style.Label("", 9, Style.Light);
     private readonly Label footer = Style.Label("", 10, Style.Light);
+    private readonly Label reportSize = Style.Label("报告目录大小…", 9, Style.Light);
     private readonly Label activity = Style.Label("", 9, Style.Light);
     private readonly Label[] readings = new Label[10];
     private readonly Label[] details = new Label[10];
@@ -177,6 +178,7 @@ sealed class MonitorWindow : Form
     private bool closingForSystem;
     private Task<RecordingResult> saveTask;
     private Task exportTask;
+    private bool readingReportSize, reportSizeDirty;
     private int visibleAutoMarks, visibleManualMarks, visibleSamples;
 
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
@@ -270,8 +272,17 @@ sealed class MonitorWindow : Form
         layout.Controls.Add(hardware, 0, 5);
         activity.Anchor = AnchorStyles.Left;
         layout.Controls.Add(activity, 0, 6);
-        footer.Anchor = AnchorStyles.Left;
-        layout.Controls.Add(footer, 0, 7);
+        var footerRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+        footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 174));
+        footer.AutoSize = false;
+        footer.AutoEllipsis = true;
+        footer.Dock = DockStyle.Fill;
+        footer.TextAlign = ContentAlignment.MiddleLeft;
+        reportSize.Anchor = AnchorStyles.Right;
+        footerRow.Controls.Add(footer, 0, 0);
+        footerRow.Controls.Add(reportSize, 1, 0);
+        layout.Controls.Add(footerRow, 0, 7);
 
         start.Click += (sender, args) => {
             int pid = findGame();
@@ -281,6 +292,7 @@ sealed class MonitorWindow : Form
         mark.Click += (sender, args) => Mark();
         export.Click += (sender, args) => Export();
         folder.Click += (sender, args) => {
+            RefreshReportSize();
             try { Directory.CreateDirectory(reportRoot); Process.Start("explorer.exe", "\"" + reportRoot + "\""); }
             catch (Exception error) { ShowProblem(error); }
         };
@@ -299,7 +311,7 @@ sealed class MonitorWindow : Form
             Size size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
             Bounds = new Rectangle(area.X + (area.Width - size.Width) / 2, area.Y + (area.Height - size.Height) / 2, size.Width, size.Height);
         };
-        if (!testMode) Shown += (sender, args) => { Tick(); timer.Start(); };
+        if (!testMode) Shown += (sender, args) => { RefreshReportSize(); Tick(); timer.Start(); };
         FormClosing += HandleClosing;
         FormClosed += (sender, args) => timer.Dispose();
         AutoScaleDimensions = new SizeF(96, 96);
@@ -523,6 +535,7 @@ sealed class MonitorWindow : Form
                 start.Text = "开始录制";
                 elevate.Enabled = !admin;
                 export.Enabled = latest != null;
+                if (!closeWhenSaved) RefreshReportSize();
             }
         }
         if (closeWhenSaved) Close();
@@ -568,6 +581,7 @@ sealed class MonitorWindow : Form
                 start.Enabled = true;
                 export.Enabled = latest != null;
                 elevate.Enabled = !admin;
+                if (!closeWhenSaved) RefreshReportSize();
             }
             exportTask = null;
             if (!closingForSystem && !IsDisposed && closeWhenSaved) Close();
@@ -586,12 +600,63 @@ sealed class MonitorWindow : Form
         finally { if (File.Exists(staging)) File.Delete(staging); }
     }
 
+    private async void RefreshReportSize()
+    {
+        if (readingReportSize) { reportSizeDirty = true; return; }
+        readingReportSize = true;
+        try
+        {
+            do
+            {
+                reportSizeDirty = false;
+                string value;
+                try
+                {
+                    long bytes = await Task.Run(() => ReportDirectoryBytes(reportRoot));
+                    value = "报告目录 " + (bytes / 1048576.0).ToString("0.#") + " MiB";
+                }
+                catch (IOException) { value = "报告目录大小不可用"; }
+                catch (UnauthorizedAccessException) { value = "报告目录大小不可用"; }
+                if (closingForSystem || IsDisposed) return;
+                reportSize.Text = value;
+            }
+            while (reportSizeDirty);
+        }
+        finally { readingReportSize = false; }
+    }
+
+    private static long ReportDirectoryBytes(string root)
+    {
+        if (!Directory.Exists(root)) return 0;
+        long total = 0;
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        while (pending.Count > 0)
+        {
+            foreach (FileSystemInfo entry in pending.Pop().EnumerateFileSystemInfos())
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var directory = entry as DirectoryInfo;
+                if (directory != null) pending.Push(directory);
+                else total += ((FileInfo)entry).Length;
+            }
+        }
+        return total;
+    }
+
     private void ShowProblem(Exception error)
     { MessageBox.Show(this, error.Message, "记录器遇到问题", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
 
     public static void Test(string folder)
     {
         Directory.CreateDirectory(folder);
+        string sizeRoot = Path.Combine(folder, "report-size");
+        if (ReportDirectoryBytes(sizeRoot) != 0) throw new InvalidOperationException("Missing report directory is not zero");
+        string nested = Path.Combine(sizeRoot, "raw");
+        Directory.CreateDirectory(nested);
+        File.WriteAllBytes(Path.Combine(sizeRoot, "archive.zip"), new byte[13]);
+        File.WriteAllBytes(Path.Combine(nested, "sample.csv"), new byte[8]);
+        if (ReportDirectoryBytes(sizeRoot) != 21) throw new InvalidOperationException("Report size did not include ZIP and raw files");
         string findGameTiming = MeasureFindGame();
         string traceCleanupCheck = TarkovTraceCleanup.Test();
         var mutableSample = new Sample { Gpu = 17, GpuState = "P2" };
@@ -779,6 +844,7 @@ sealed class MonitorWindow : Form
             + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
             + "\n" + findGameTiming + "\n" + traceCleanupCheck + "\nPID " + live.GamePid
+            + "\nReport size includes both archives and raw files: PASS"
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
