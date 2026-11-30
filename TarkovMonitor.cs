@@ -584,6 +584,7 @@ sealed class MonitorWindow : Form
             throw new InvalidOperationException("Shutdown did not recognize completed save");
         NvidiaCapture.TestRetryPolicy();
         FrameOutput.Test();
+        TarkovProgram.TestJobCleanup(folder);
         var detection = new GameWatch();
         if (detection.ShouldStart(0) || !detection.ShouldStart(42)) throw new InvalidOperationException("Game launch detection");
         detection.Begin(42);
@@ -727,7 +728,7 @@ sealed class MonitorWindow : Form
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
         File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
-            + "\nFrame enqueue during blocked flush, row ordering: PASS\nPID " + live.GamePid
+            + "\nFrame enqueue during blocked flush, row ordering, force-killed Job Object owner: PASS\nPID " + live.GamePid
             + "\nGPU " + Sample.N(live.Gpu) + ", " + Sample.N(live.GpuTemp) + " C, " + Sample.N(live.GpuPower) + " W"
             + "\nCPU " + Sample.N(live.CpuTemp) + " C " + live.TemperatureSource + ", " + Sample.N(live.CpuMhz) + " MHz"
             + "\n" + frameState + "\n" + zip);
@@ -739,6 +740,13 @@ static class TarkovProgram
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--self-test-job-child")
+        {
+            System.Threading.Thread.Sleep(30000);
+            return 0;
+        }
+        if (args.Length == 2 && args[0] == "--self-test-job-owner")
+            return RunJobOwner(args[1]);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         if (args.Length == 2 && args[0] == "--self-test")
@@ -748,5 +756,49 @@ static class TarkovProgram
         }
         Application.Run(new MonitorWindow());
         return 0;
+    }
+
+    private static int RunJobOwner(string signal)
+    {
+        using (var first = Feed.Start(Application.ExecutablePath, "--self-test-job-child", line => { }))
+        using (var second = Feed.Start(Application.ExecutablePath, "--self-test-job-child", line => { }))
+        {
+            File.WriteAllLines(signal + ".tmp", new[] { first.Process.Id.ToString(), second.Process.Id.ToString() });
+            File.Move(signal + ".tmp", signal);
+            System.Threading.Thread.Sleep(15000);
+        }
+        return 0;
+    }
+
+    internal static void TestJobCleanup(string folder)
+    {
+        string signal = Path.Combine(folder, "job-" + Guid.NewGuid().ToString("N") + ".pids");
+        var children = new List<Process>();
+        using (var owner = Process.Start(new ProcessStartInfo(Application.ExecutablePath,
+            "--self-test-job-owner \"" + signal + "\"") { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            try
+            {
+                var wait = Stopwatch.StartNew();
+                while (!File.Exists(signal) && !owner.HasExited && wait.ElapsedMilliseconds < 6000)
+                    System.Threading.Thread.Sleep(30);
+                if (!File.Exists(signal)) throw new InvalidOperationException("Job Object test owner did not start children");
+                foreach (string pid in File.ReadAllLines(signal)) children.Add(Process.GetProcessById(int.Parse(pid)));
+                if (children.Count != 2 || children.Any(child => child.HasExited))
+                    throw new InvalidOperationException("Job Object test children were not running");
+                owner.Kill();
+                if (!owner.WaitForExit(3000) || children.Any(child => !child.WaitForExit(3000)))
+                    throw new InvalidOperationException("A test child survived its force-killed Job Object owner");
+            }
+            finally
+            {
+                if (!owner.HasExited) owner.Kill();
+                foreach (Process child in children)
+                {
+                    if (!child.HasExited) child.Kill();
+                    child.Dispose();
+                }
+            }
+        }
     }
 }

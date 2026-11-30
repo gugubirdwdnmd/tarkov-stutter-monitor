@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 sealed class Metrics : IDisposable
 {
@@ -231,9 +232,78 @@ sealed class FrameReader
     }
 }
 
+sealed class ChildProcessJob : SafeHandleZeroOrMinusOneIsInvalid
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicLimits
+    {
+        public long PerProcessTime, PerJobTime;
+        public uint Flags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ActiveProcesses;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtendedLimits
+    {
+        public BasicLimits Basic;
+        public IoCounters Io;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemory, PeakJobMemory;
+    }
+
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ChildProcessJob CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(ChildProcessJob job, int infoClass, ref ExtendedLimits limits, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(ChildProcessJob job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private ChildProcessJob() : base(true) { }
+    protected override bool ReleaseHandle() { return CloseHandle(handle); }
+
+    public static ChildProcessJob Create()
+    {
+        ChildProcessJob job = CreateJobObject(IntPtr.Zero, null);
+        try
+        {
+            if (job.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "无法创建子进程 Job Object。");
+            var limits = new ExtendedLimits { Basic = new BasicLimits { Flags = JobObjectLimitKillOnJobClose } };
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref limits, (uint)Marshal.SizeOf(typeof(ExtendedLimits))))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "无法设置子进程退出策略。");
+            return job;
+        }
+        catch { job.Dispose(); throw; }
+    }
+
+    public void Add(Process process)
+    {
+        try
+        {
+            if (process.HasExited || AssignProcessToJobObject(this, process.Handle)) return;
+            int error = Marshal.GetLastWin32Error();
+            if (!process.HasExited) throw new Win32Exception(error, "无法将采集子进程加入 Job Object。");
+        }
+        catch (InvalidOperationException) { if (!process.HasExited) throw; }
+    }
+}
+
 sealed class Feed : IDisposable
 {
     internal readonly Process Process;
+    private ChildProcessJob job;
     private string errorLine = "";
     public string ErrorLine { get { return errorLine; } }
 
@@ -249,7 +319,9 @@ sealed class Feed : IDisposable
         process.ErrorDataReceived += (sender, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) feed.errorLine = args.Data.Trim(); };
         try
         {
+            feed.job = ChildProcessJob.Create();
             process.Start();
+            feed.job.Add(process);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             return feed;
@@ -266,7 +338,11 @@ sealed class Feed : IDisposable
         }
         catch (InvalidOperationException) { }
         catch (Win32Exception) { }
-        Process.Dispose();
+        finally
+        {
+            if (job != null) job.Dispose();
+            Process.Dispose();
+        }
     }
 }
 
