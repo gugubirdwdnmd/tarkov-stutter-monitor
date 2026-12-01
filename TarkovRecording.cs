@@ -132,7 +132,7 @@ sealed class RecordingWorker
     public RecordingWorker(string root, string target, int pid, Func<string, TextWriter> openFrameWriter = null, Task startupCleanup = null)
     {
         gamePid = pid;
-        var thread = new Thread(() => Run(root, target, openFrameWriter, startupCleanup)) { IsBackground = true, Name = "Tarkov session sampling" };
+        var thread = new Thread(() => Run(root, target, pid, openFrameWriter, startupCleanup)) { IsBackground = true, Name = "Program session sampling" };
         try { thread.Start(); }
         catch { wake.Dispose(); throw; }
     }
@@ -160,7 +160,7 @@ sealed class RecordingWorker
         }
     }
 
-    private void Run(string root, string target, Func<string, TextWriter> openFrameWriter, Task startupCleanup)
+    private void Run(string root, string target, int initialPid, Func<string, TextWriter> openFrameWriter, Task startupCleanup)
     {
         Session session = null;
         Exception error = null;
@@ -168,7 +168,7 @@ sealed class RecordingWorker
         {
             if (startupCleanup != null) startupCleanup.Wait(2000);
             // The sampling thread creates, uses and closes its PDH query and report writers.
-            session = new Session(root, target, openFrameWriter);
+            session = new Session(root, target, openFrameWriter, initialPid);
             SampleUntilStopped(session);
         }
         catch (Exception failure) { error = failure; }

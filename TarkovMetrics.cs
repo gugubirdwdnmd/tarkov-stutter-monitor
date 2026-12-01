@@ -441,6 +441,7 @@ sealed class Session : IDisposable
     public static readonly string Engine = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PresentMon-2.6.0-x64.exe");
     public const string Game = "EscapeFromTarkov";
     private readonly string target;
+    private readonly int targetPid;
     private readonly long baseline = Stopwatch.GetTimestamp();
     private readonly DateTimeOffset start = DateTimeOffset.Now;
     private readonly Metrics metrics;
@@ -473,9 +474,11 @@ sealed class Session : IDisposable
     public string ProcessStatus { get { return audit == null ? "等待进程采样" : audit.Status; } }
     public string GpuStatus { get { return gpu == null ? "GPU 采集不可用" : gpu.Status; } }
 
-    public Session(string root, string target = Game, Func<string, TextWriter> openFrameWriter = null)
+    public Session(string root, string target = Game, Func<string, TextWriter> openFrameWriter = null, int targetPid = 0)
     {
         this.target = target;
+        this.targetPid = targetPid;
+        lastTargetPid = targetPid;
         Folder = Path.Combine(root, start.ToString("yyyy-MM-dd_HH-mm-ss-fff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 5));
         Directory.CreateDirectory(Folder);
         try
@@ -498,7 +501,9 @@ sealed class Session : IDisposable
             try
             {
                 if (!File.Exists(Engine)) throw new FileNotFoundException("缺少 PresentMon 文件。请先解压整个软件包。");
-                present = Feed.Start(Engine, "--process_name \"" + target + ".exe\" --v1_metrics --qpc_time --no_track_input"
+                string filter = targetPid > 0 ? "--process_id " + targetPid.ToString(CultureInfo.InvariantCulture)
+                    : "--process_name \"" + target + ".exe\"";
+                present = Feed.Start(Engine, filter + " --v1_metrics --qpc_time --no_track_input"
                     + " --no_console_stats --output_stdout --session_name " + traceName, AcceptFrame);
                 presentPid = present.Process.Id;
             }
@@ -532,7 +537,8 @@ sealed class Session : IDisposable
         {
             if (frameError != null) return;
             Frame frame = parser.Parse(text);
-            if (frame == null || frame.Qpc < baseline || frame.Qpc > Stopwatch.GetTimestamp() + Stopwatch.Frequency)
+            if (frame == null || (targetPid > 0 && frame.Pid != targetPid)
+                || frame.Qpc < baseline || frame.Qpc > Stopwatch.GetTimestamp() + Stopwatch.Frequency)
                 return;
             lock (gate)
             {
@@ -756,14 +762,16 @@ sealed class Session : IDisposable
     internal static void TestFrameDrainOnStop(string root)
     {
         string folder;
-        using (var capture = new Session(root, "TarkovRecorderTestDummy"))
+        using (var capture = new Session(root, "TarkovRecorderTestDummy", targetPid: 74123))
         {
             folder = capture.Folder;
             capture.Tick(0);
             capture.AcceptFrame("Application,ProcessID,SwapChainAddress,msBetweenPresents,QPCTime");
             capture.AcceptFrame("fixture.exe,74123,0xF1,13.75," + Stopwatch.GetTimestamp());
+            capture.AcceptFrame("fixture.exe,74124,0xF1,150.0," + Stopwatch.GetTimestamp());
         }
         if (!File.ReadLines(Path.Combine(folder, "frames.csv")).Any(line => line.Contains(",74123,F1,13.75,"))
+            || File.ReadLines(Path.Combine(folder, "frames.csv")).Any(line => line.Contains(",74124,"))
             || !File.ReadAllText(Path.Combine(folder, "report.txt")).Contains("帧写盘队列溢出丢弃数  0"))
             throw new InvalidOperationException("Session stop did not drain the frame queue or report drops");
     }

@@ -680,12 +680,32 @@ sealed class MonitorWindow : Form
 
     private static void Archive(string source, string path)
     {
+        source = Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        path = Path.GetFullPath(path);
+        if (path.StartsWith(source + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("请选择录制目录以外的位置保存 ZIP。");
+        if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("录制目录是链接，无法安全导出。");
+        string[] names = { "report.txt", TarkovDiagnostics.FileName, "seconds.csv", "frames.csv", "markers.csv",
+            "stutter_windows.csv", "cpu_cores.csv", "devices.csv", "observer.csv", "process_index.csv",
+            "process_samples.csv", "process_spikes.csv" };
+        foreach (string name in names)
+        {
+            string input = Path.Combine(source, name);
+            if (File.Exists(input) && (File.GetAttributes(input) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("录制包含链接文件，无法安全导出。");
+        }
         try { TarkovDiagnostics.Write(source, Path.Combine(source, TarkovDiagnostics.FileName)); }
         catch (Exception error) { Trace.WriteLine("Diagnostics unavailable: " + error.GetType().Name); }
         string staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            ZipFile.CreateFromDirectory(source, staging, CompressionLevel.Fastest, false, System.Text.Encoding.UTF8);
+            using (var archive = ZipFile.Open(staging, ZipArchiveMode.Create, System.Text.Encoding.UTF8))
+                foreach (string name in names)
+                {
+                    string input = Path.Combine(source, name);
+                    if (File.Exists(input)) archive.CreateEntryFromFile(input, name, CompressionLevel.Fastest);
+                }
             if (File.Exists(path)) File.Replace(staging, path, null);
             else File.Move(staging, path);
         }
@@ -856,10 +876,21 @@ sealed class MonitorWindow : Form
             reportFolder = capture.Folder;
         }
         string zip = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".zip");
+        File.WriteAllText(Path.Combine(reportFolder, "unrelated-test.txt"), "Do not include");
+        string nestedZip = Path.Combine(reportFolder, "nested.zip");
+        try
+        {
+            Archive(reportFolder, nestedZip);
+            throw new InvalidOperationException("Export accepted an output inside its input directory");
+        }
+        catch (IOException error)
+        {
+            if (!error.Message.Contains("录制目录以外") || File.Exists(nestedZip)) throw;
+        }
         Archive(reportFolder, zip);
         using (var archive = ZipFile.OpenRead(zip))
         {
-            if (archive.Entries.Count != 12 || archive.GetEntry(TarkovDiagnostics.FileName) == null
+            if (archive.Entries.Count != 12 || archive.GetEntry("unrelated-test.txt") != null || archive.GetEntry(TarkovDiagnostics.FileName) == null
                 || archive.GetEntry("markers.csv") == null || archive.GetEntry("frames.csv") == null
                 || archive.GetEntry("stutter_windows.csv") == null || archive.GetEntry("process_samples.csv") == null)
                 throw new InvalidOperationException("Report packaging failed");
@@ -965,7 +996,7 @@ sealed class MonitorWindow : Form
             if (!window.IsDisposed || Directory.GetFiles(automationFolder, "*.zip").Length != 1)
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
-        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nNon-Tarkov process session and archived diagnosis: PASS\nHardware alert trigger, deduplication and recovery: PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
+        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nArchive input/output isolation and report file allowlist: PASS\nNon-Tarkov process session and archived diagnosis: PASS\nHardware alert trigger, deduplication and recovery: PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
             + "\nFrame enqueue during blocked flush, queue limit, stop drain, force-killed Job Object owner: PASS"
             + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"
