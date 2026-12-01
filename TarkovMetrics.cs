@@ -564,10 +564,10 @@ sealed class Session : IDisposable
                 return "帧采集权限不足 · 停止后用「管理员模式」重开";
             return "帧采集已停止 · PresentMon 退出码 " + present.Process.ExitCode;
         }
-        if (pid <= 0) return "在等塔科夫启动";
+        if (pid <= 0) return "等待目标程序";
         lock (gate)
             return lastFrame > 0 && Stopwatch.GetTimestamp() - lastFrame < 3 * Stopwatch.Frequency
-                ? "正在采集塔科夫帧时间" : "已发现塔科夫 · 等待渲染帧";
+                ? "正在采集帧时间" : "暂无可采集的渲染帧";
     }
 
     public static int FindGame(string name = Game)

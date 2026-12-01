@@ -70,7 +70,9 @@ sealed class DiagnosisWindow : Form
     {
         string[] lines = File.ReadAllLines(reportPath);
         events = ReadEvents(lines);
-        Text = "诊断报告";
+        string session = lines.FirstOrDefault(line => line.StartsWith("会话 ", StringComparison.Ordinal));
+        string stamp = session == null || session.Length < 19 ? "" : " · " + session.Substring(3, 16).Replace('T', ' ');
+        Text = "已结束的录制" + stamp;
         ClientSize = new Size(1020, 670);
         MinimumSize = new Size(800, 520);
         StartPosition = FormStartPosition.CenterParent;
@@ -91,7 +93,11 @@ sealed class DiagnosisWindow : Form
             string label = Categories[i];
             string summary = lines.FirstOrDefault(line => line.StartsWith(label + "：", StringComparison.Ordinal));
             string fallback = label == "掉线" ? "没有此程序的专用连接日志" : "请查看报告的数据覆盖";
-            var card = Style.Button(label + Environment.NewLine + (summary == null ? fallback : summary.Substring(label.Length + 1).TrimEnd('。')), 100);
+            string shortSummary = summary == null ? fallback : summary.Substring(label.Length + 1).Split('。')[0];
+            if (i == 0) shortSummary = shortSummary.Split('（')[0];
+            if ((i == 2 || i == 3) && shortSummary.StartsWith("未匹配", StringComparison.Ordinal))
+                shortSummary = "未发现相关记录";
+            var card = Style.Button(label + Environment.NewLine + shortSummary, 100);
             card.Dock = DockStyle.Fill;
             card.Click += (sender, args) => { category = index; RefreshEvents(); };
             cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
