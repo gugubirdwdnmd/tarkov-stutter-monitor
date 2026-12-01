@@ -498,7 +498,7 @@ sealed class Session : IDisposable
             try
             {
                 if (!File.Exists(Engine)) throw new FileNotFoundException("缺少 PresentMon 文件。请先解压整个软件包。");
-                present = Feed.Start(Engine, "--process_name " + target + ".exe --v1_metrics --qpc_time --no_track_input"
+                present = Feed.Start(Engine, "--process_name \"" + target + ".exe\" --v1_metrics --qpc_time --no_track_input"
                     + " --no_console_stats --output_stdout --session_name " + traceName, AcceptFrame);
                 presentPid = present.Process.Id;
             }
@@ -574,9 +574,13 @@ sealed class Session : IDisposable
         return pid;
     }
 
+    internal readonly HardwareAlerts Alerts = new HardwareAlerts();
+    private int lastTargetPid;
+
     public Sample Tick(int? currentPid = null)
     {
         int pid = currentPid ?? FindGame(target);
+        if (pid > 0) lastTargetPid = pid;
         long now = Stopwatch.GetTimestamp();
         var result = metrics.Read(pid);
         result.Time = At(now);
@@ -599,6 +603,7 @@ sealed class Session : IDisposable
         FlushFrames();
         samples.WriteLine(result.Csv());
         samples.Flush();
+        Alerts.Update(result);
         Samples++;
         return result;
     }
@@ -671,6 +676,7 @@ sealed class Session : IDisposable
             "塔科夫卡顿记录器 1.2", "状态  " + state, "开始  " + start.ToString("o"),
             "记录时长（秒）  " + Sample.N(Elapsed.TotalSeconds), "硬件采样数  " + Samples,
             "手动卡顿标记  " + Marks, "自动长帧标记  " + AutomaticMarks,
+            Alerts.Report,
             "单帧记录数  " + frameOutput.Count, "帧写盘队列溢出丢弃数  " + frameOutput.Dropped,
             "CPU  " + Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", ""),
             "NVIDIA GPU  " + (gpuReading == null ? "" : gpuReading.Name + " · 驱动 " + gpuReading.Driver),
@@ -678,7 +684,7 @@ sealed class Session : IDisposable
             gpu == null ? "" : "NVIDIA 实际采集索引  " + gpu.UsedIndex,
             audit == null ? "" : "游戏 PID 的 GPU Engine LUID  " + audit.GameGpuSummary,
             gpu == null ? "" : "GPU 采集  " + gpu.Diagnostic,
-            "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe",
+            "逻辑处理器数  " + Environment.ProcessorCount, "采集目标  " + target + ".exe", "目标 PID  " + lastTargetPid,
             "采样程序 PID  " + Process.GetCurrentProcess().Id + " / PresentMon " + presentPid + " / NVIDIA CLI " + (gpu == null ? 0 : gpu.Pid),
             audit == null ? "" : "Windows 进程计数器  " + audit.CounterSet + " · " + audit.Performance,
             "单帧数据见 frames.csv。以 QueryPerformanceCounter 将帧、硬件采样、手动标记对齐。",

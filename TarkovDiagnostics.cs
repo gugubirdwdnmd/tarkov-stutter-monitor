@@ -20,6 +20,8 @@ static class TarkovDiagnostics
         public DateTimeOffset Time;
         public string Text;
         public string Fingerprint;
+        public bool Network;
+        public bool Hang;
     }
 
     private sealed class Hitch
@@ -38,28 +40,54 @@ static class TarkovDiagnostics
     {
         public int Pid;
         public Frames Main;
+        public readonly List<string> FpsDrops = new List<string>();
     }
 
     public static void Write(string folder, string output)
     {
         var header = File.ReadLines(Path.Combine(folder, "report.txt")).ToArray();
+        string target = OptionalHeader(header, "采集目标") ?? Game;
+        bool tarkov = string.Equals(target, Game, StringComparison.OrdinalIgnoreCase);
+        int recordedPid;
+        int.TryParse(OptionalHeader(header, "目标 PID"), out recordedPid);
         if (Header(header, "状态") != "已停止") throw new InvalidOperationException("请先结束录制，再生成诊断。");
         DateTimeOffset start = DateTimeOffset.Parse(Header(header, "开始"), Invariant);
         double duration = double.Parse(Header(header, "记录时长（秒）"), Invariant);
         DateTimeOffset end = start.AddSeconds(duration);
         var timeline = new List<Evidence>();
         var availability = new List<string>();
-        var lines = new List<string> { "塔科夫崩溃与卡顿诊断", "会话 " + start.ToString("o") + " 至 " + end.ToString("o") };
+        var lines = new List<string> { "程序性能诊断 · " + target, "会话 " + start.ToString("o") + " 至 " + end.ToString("o") };
+        var details = new List<string>();
+        string workingSet = null;
+        Attempt("目标进程内存", availability, () => {
+            using (var reader = File.ReadLines(Path.Combine(folder, "seconds.csv")).GetEnumerator())
+            {
+                if (!reader.MoveNext()) return "无采样";
+                string[] columns = reader.Current.Split(',');
+                int pidColumn = Array.IndexOf(columns, "game_pid");
+                if (pidColumn < 0) return "旧报告无 PID 列";
+                var rows = new List<string[]>();
+                while (reader.MoveNext())
+                {
+                    string[] data = reader.Current.Split(',');
+                    int pid;
+                    if (data.Length == columns.Length && int.TryParse(data[pidColumn], out pid)
+                        && pid > 0 && (recordedPid == 0 || recordedPid == pid)) rows.Add(data);
+                }
+                workingSet = Range(rows.ToArray(), columns, "game_working_set_mib", " MiB");
+                return workingSet;
+            }
+        });
         FrameSummary frames = null;
         Attempt("帧时间与硬件采样", availability, () => {
-            frames = ReadFrames(folder);
-            AppendHitches(folder, frames, lines);
+            frames = ReadFrames(folder, recordedPid);
+            AppendHitches(folder, frames, details);
             return frames.Main == null ? "未录到帧" : "已读取";
         });
         bool crash = false;
         Attempt("Windows 应用程序日志", availability, () => {
             crash = ReadWindows("Application", "EventID=1000 or EventID=1001 or EventID=1002", start,
-                end.AddSeconds(60), frames == null ? 0 : frames.Pid, timeline);
+                end.AddSeconds(60), recordedPid != 0 ? recordedPid : frames == null ? 0 : frames.Pid, timeline, target);
             return "已查询（包含停止后 60 秒）";
         });
         Attempt("Windows GPU 内核故障报告", availability, () => {
@@ -71,9 +99,41 @@ static class TarkovDiagnostics
                 start, end.AddSeconds(15), 0, timeline);
             return "已查询";
         });
-        Attempt("游戏阶段日志", availability, () => ReadGameStages(start, end, timeline));
         bool removed = false, removalReason = false;
-        Attempt("Unity 崩溃文件", availability, () => ReadCrash(start, end, timeline, out removed, out removalReason));
+        if (tarkov)
+        {
+            Attempt("游戏阶段日志", availability, () => ReadGameStages(start, end, timeline));
+            Attempt("Unity 崩溃文件", availability, () => ReadCrash(start, end, timeline, out removed, out removalReason));
+        }
+        lines.Add("");
+        lines.Add("先看结论");
+        int alertRow = Array.FindIndex(header, row => row.StartsWith("硬件预警  ", StringComparison.Ordinal));
+        if (alertRow >= 0) lines.Add(header[alertRow]);
+        if (workingSet != null && workingSet != "缺失") lines.Add("目标进程实占内存范围：" + workingSet);
+        lines.Add("崩溃：" + (crash ? (removed ? "有目标程序崩溃记录，Unity 同时报告图形设备丢失。" : "有目标程序崩溃记录，见证据时间线。") :
+            (removed ? "Unity 报告图形设备丢失，未匹配 Windows 崩溃事件。" : "未匹配到 Windows 目标程序崩溃事件。")));
+        var hang = timeline.Where(entry => entry.Hang).OrderBy(entry => entry.Time).FirstOrDefault();
+        if (hang != null) lines.Add("无响应：系统有目标程序挂起记录，首条 " + hang.Time.ToString("HH:mm:ss.fff") + "。");
+        var network = timeline.Where(entry => entry.Network).OrderBy(entry => entry.Time).ToArray();
+        if (tarkov) lines.Add("掉线：" + (network.Length == 0 ? "未匹配到明确的连接错误。路由和服务器侧状态未知，详见数据覆盖。" :
+            network.Length + " 条游戏连接错误，首条 " + network[0].Time.ToString("HH:mm:ss.fff") + "。按时间线区分战局连接与后端请求。"));
+        else lines.Add("应用专用日志：当前目标没有专用解析器，连接问题需结合应用自己的日志。");
+        if (frames == null || frames.Main == null)
+            lines.Add("卡顿与掉帧：无有效帧记录，无法判断。");
+        else
+        {
+            lines.Add("瞬时卡顿：" + frames.Main.Over100 + " 次帧间隔至少 100 ms" + (frames.Main.Worst.Count == 0 ? "。" :
+                "，最长 " + frames.Main.Worst[0].Ms.ToString("0.#", Invariant) + " ms（" + frames.Main.Worst[0].Start.ToString("HH:mm:ss.fff") + "）。"));
+            lines.Add("持续掉帧：" + (frames.FpsDrops.Count == 0 ? "未检出满足条件的窗口，开场无基线时跳过。" :
+                frames.FpsDrops.Count + " 个窗口。"));
+            lines.AddRange(frames.FpsDrops.Take(5));
+        }
+        if (details.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("最严重长帧与附近证据");
+            lines.AddRange(details);
+        }
 
         lines.Add("");
         lines.Add("证据时间线");
@@ -81,14 +141,30 @@ static class TarkovDiagnostics
             .GroupBy(item => new { item.Time, item.Text }).Select(group => group.First()))
             lines.Add(entry.Time.ToString("MM-dd HH:mm:ss.fff zzz") + "  " + entry.Text);
         if (timeline.Count == 0) lines.Add("查询窗口内未找到匹配证据。");
-        if (crash) Attempt("近 7 天相似崩溃", availability, () => AppendHistory(start, timeline, lines));
+        if (alertRow >= 0)
+        {
+            var alerts = header.Skip(alertRow + 1).TakeWhile(row =>
+            {
+                int separator = row.IndexOf("  ", StringComparison.Ordinal);
+                DateTimeOffset time;
+                return separator > 0 && DateTimeOffset.TryParseExact(row.Substring(0, separator),
+                    "o", Invariant, DateTimeStyles.None, out time);
+            }).ToArray();
+            if (alerts.Length > 0)
+            {
+                lines.Add("");
+                lines.Add("录制期间的硬件预警");
+                lines.AddRange(alerts);
+            }
+        }
+        if (crash && tarkov) Attempt("近 7 天相似崩溃", availability, () => AppendHistory(start, timeline, lines));
         lines.Add("");
         if (removed && crash)
             lines.Add("判读：Unity 记录 D3D11 设备丢失，Windows 记录塔科夫崩溃。按上述时间核对先后关系。");
         else if (crash)
-            lines.Add("判读：Windows 记录塔科夫崩溃，触发原因需结合游戏日志和转储。");
+            lines.Add("判读：Windows 记录目标程序崩溃，触发原因需结合应用日志和转储。");
         else
-            lines.Add("判读：此窗口未匹配到 Windows 上的塔科夫崩溃事件。长帧本身只反映出帧间隔。");
+            lines.Add("判读：长帧反映画面提交间隔。");
         if (removed && !removalReason)
             lines.Add("仍缺证据：日志未提供 GetDeviceRemovedReason 的具体结果，设备为何丢失尚无法确认。");
         if (crash)
@@ -114,6 +190,13 @@ static class TarkovDiagnostics
         return lines.First(line => line.StartsWith(prefix, StringComparison.Ordinal)).Substring(prefix.Length);
     }
 
+    private static string OptionalHeader(IEnumerable<string> lines, string key)
+    {
+        string prefix = key + "  ";
+        string value = lines.FirstOrDefault(line => line.StartsWith(prefix, StringComparison.Ordinal));
+        return value == null ? null : value.Substring(prefix.Length);
+    }
+
     private static void Attempt(string source, List<string> coverage, Func<string> read)
     {
         try { coverage.Add(source + "  " + read()); }
@@ -121,7 +204,7 @@ static class TarkovDiagnostics
     }
 
     // Recorder frame and hardware files have fixed numeric/timestamp columns.
-    private static FrameSummary ReadFrames(string folder)
+    private static FrameSummary ReadFrames(string folder, int expectedPid)
     {
         var chains = new Dictionary<Tuple<int, string>, Frames>();
         foreach (string row in File.ReadLines(Path.Combine(folder, "frames.csv")).Skip(1))
@@ -133,6 +216,7 @@ static class TarkovDiagnostics
             if (data.Length < 5 || !int.TryParse(data[2], out pid) ||
                 !DateTimeOffset.TryParse(data[0], Invariant, DateTimeStyles.None, out time) ||
                 !double.TryParse(data[4], NumberStyles.Float, Invariant, out ms) || !(ms > 0) || double.IsInfinity(ms)) continue;
+            if (expectedPid != 0 && expectedPid != pid) continue;
             var key = Tuple.Create(pid, data[3]);
             Frames chain;
             if (!chains.TryGetValue(key, out chain)) chains.Add(key, chain = new Frames());
@@ -165,6 +249,24 @@ static class TarkovDiagnostics
                 if (data.Length == fields.Length && DateTimeOffset.TryParse(data[0], Invariant, DateTimeStyles.None, out time))
                     samples.Add(Tuple.Create(time, data));
             }
+            AppendFpsDrops(samples, fields, frames.FpsDrops);
+            string spikePath = Path.Combine(folder, "process_spikes.csv");
+            var spikes = new List<Tuple<DateTimeOffset, string, string, double, double>>();
+            if (File.Exists(spikePath))
+            {
+                foreach (string row in File.ReadLines(spikePath).Skip(1))
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(row,
+                        "^([^,]+),[^,]*,[^,]*,[^,]*,\"((?:[^\"]|\"\")*)\",([^,]+),([^,]+),[^,]+,([^,]+)$");
+                    DateTimeOffset time;
+                    double observed, delta;
+                    if (match.Success && DateTimeOffset.TryParse(match.Groups[1].Value, Invariant, DateTimeStyles.None, out time)
+                        && double.TryParse(match.Groups[4].Value, NumberStyles.Float, Invariant, out observed)
+                        && double.TryParse(match.Groups[5].Value, NumberStyles.Float, Invariant, out delta))
+                        spikes.Add(Tuple.Create(time, match.Groups[2].Value.Replace("\"\"", "\""), match.Groups[3].Value, observed, delta));
+                }
+            }
+            lines.Add("长帧对照使用前 15 至 5 秒；进程采样约每 1.5 秒，同窗突增仅供排查。");
             foreach (Hitch hitch in frames.Main.Worst)
             {
                 var window = samples.Where(sample => sample.Item1 >= hitch.Start.AddSeconds(-1)
@@ -174,7 +276,62 @@ static class TarkovDiagnostics
                 lines.Add("  GPU 利用率 " + Range(window, fields, "gpu_pct", "%") + "，CPU 温度 "
                     + Range(window, fields, "cpu_temp_c", "°C") + "，可用内存 " + Range(window, fields, "ram_available_mib", " MiB")
                     + "，磁盘平均传输延迟 " + Range(window, fields, "disk_avg_transfer_ms", " ms"));
+                var baseline = samples.Where(sample => sample.Item1 >= hitch.Start.AddSeconds(-15)
+                    && sample.Item1 < hitch.Start.AddSeconds(-5)).Select(sample => sample.Item2).ToArray();
+                lines.Add("  磁盘读入内存页 " + Range(window, fields, "pages_input_per_second", " 页/秒")
+                    + "；此前 " + Range(baseline, fields, "pages_input_per_second", " 页/秒")
+                    + "，可用内存此前 " + Range(baseline, fields, "ram_available_mib", " MiB"));
+                foreach (var metric in spikes.Where(spike => spike.Item1 >= hitch.Start.AddSeconds(-1.5)
+                    && spike.Item1 <= hitch.End.AddSeconds(1.5)).GroupBy(spike => spike.Item3).OrderBy(group => group.Key))
+                {
+                    string label;
+                    string unit;
+                    switch (metric.Key)
+                    {
+                        case "page_faults_s": label = "进程页面错误（含软错误）"; unit = " 次/秒"; break;
+                        case "cpu_pct_one_core": label = "进程 CPU（按单核计）"; unit = "%"; break;
+                        case "process_io_mib_s": label = "进程 I/O（含非磁盘）"; unit = " MiB/s"; break;
+                        default: continue;
+                    }
+                    var top = metric.GroupBy(spike => spike.Item2)
+                        .Select(group => group.OrderByDescending(spike => spike.Item5).First())
+                        .OrderByDescending(spike => spike.Item5).Take(2);
+                    lines.Add("  " + label + "突增：" + string.Join("；", top.Select(spike => spike.Item2
+                        + " " + spike.Item4.ToString("0.#", Invariant) + unit
+                        + "（" + spike.Item1.ToString("HH:mm:ss.fff") + "）")));
+                }
             }
+        }
+    }
+
+    private static void AppendFpsDrops(List<Tuple<DateTimeOffset, string[]>> samples, string[] fields, List<string> result)
+    {
+        int fps = Array.IndexOf(fields, "fps");
+        int chain = Array.IndexOf(fields, "swap_chain");
+        int pid = Array.IndexOf(fields, "game_pid");
+        if (fps < 0 || chain < 0 || pid < 0) return;
+        for (int i = 5; i + 2 < samples.Count; i++)
+        {
+            var window = samples.GetRange(i - 5, 8);
+            string currentChain = samples[i].Item2[chain];
+            string currentPid = samples[i].Item2[pid];
+            var values = new List<double>();
+            if (string.IsNullOrEmpty(currentChain) || currentPid == "0") continue;
+            foreach (var sample in window)
+            {
+                double value;
+                if (sample.Item2[chain] != currentChain || sample.Item2[pid] != currentPid
+                    || !double.TryParse(sample.Item2[fps], NumberStyles.Float, Invariant, out value)
+                    || !(value > 0) || double.IsInfinity(value)) break;
+                values.Add(value);
+            }
+            if (values.Count != 8 || window.Zip(window.Skip(1), (left, right) =>
+                (right.Item1 - left.Item1).TotalSeconds).Any(gap => gap < 0.5 || gap > 1.6)) continue;
+            double median = values.Take(5).OrderBy(value => value).ElementAt(2);
+            if (values.Skip(5).Any(value => value > median * 0.7)) continue;
+            result.Add("  " + samples[i].Item1.ToString("HH:mm:ss.fff") + " · 连续三次采样均比前五次中位数低至少 30%（"
+                + median.ToString("0", Invariant) + " FPS → " + values.Skip(5).Min().ToString("0", Invariant) + " FPS）");
+            i += 2;
         }
     }
 
@@ -191,7 +348,7 @@ static class TarkovDiagnostics
         return values.Count == 0 ? "缺失" : values.Min().ToString("0.#", Invariant) + "–" + values.Max().ToString("0.#", Invariant) + unit;
     }
 
-    private static bool ReadWindows(string channel, string ids, DateTimeOffset start, DateTimeOffset end, int pid, List<Evidence> timeline)
+    private static bool ReadWindows(string channel, string ids, DateTimeOffset start, DateTimeOffset end, int pid, List<Evidence> timeline, string target = Game)
     {
         string format = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
         string query = "*[System[(" + ids + ") and TimeCreated[@SystemTime >= '" + start.UtcDateTime.ToString(format, Invariant)
@@ -222,7 +379,7 @@ static class TarkovDiagnostics
                 {
                     XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
                     var data = XElement.Parse(record.ToXml()).Descendants(ns + "Data").ToList();
-                    if (!data.Any(value => string.Equals(value.Value, Game, StringComparison.OrdinalIgnoreCase))) continue;
+                    if (!data.Any(value => string.Equals(value.Value, target, StringComparison.OrdinalIgnoreCase))) continue;
                     string id = Value(data, "ProcessId");
                     int process;
                     if (pid != 0 && TryPid(id, out process) && process != pid) continue;
@@ -233,7 +390,8 @@ static class TarkovDiagnostics
                     string code = Value(data, record.Id == 1000 ? "ExceptionCode" : "P7");
                     string offset = Value(data, record.Id == 1000 ? "FaultingOffset" : "P8");
                     if (record.Id == 1000 || type == "APPCRASH" || type == "BEX64") crashed = true;
-                    evidence.Text += " " + Game + " " + type;
+                    evidence.Hang = record.Id == 1002 || type.StartsWith("AppHang", StringComparison.Ordinal);
+                    evidence.Text += " " + target + " " + type;
                     if (Regex.IsMatch(module, @"^[a-zA-Z0-9_.-]+.dll$")) evidence.Text += " 模块 " + module;
                     if (Regex.IsMatch(code, @"^(?:0x)?[0-9a-fA-F]{8}$")) evidence.Text += " 异常 " + code;
                     if (Regex.IsMatch(offset, @"^(?:0x)?[0-9a-fA-F]{8,16}$")) evidence.Text += " 偏移 " + offset;
@@ -331,23 +489,38 @@ static class TarkovDiagnostics
                 string name = Path.GetFileName(session);
                 DateTime launched;
                 if (name.Length < 23 || !DateTime.TryParseExact(name.Substring(4, 19), "yyyy.MM.dd_HH-mm-ss", Invariant,
-                    DateTimeStyles.AssumeLocal, out launched) || new DateTimeOffset(launched) < start.AddSeconds(-90)
+                    DateTimeStyles.AssumeLocal, out launched)
                     || new DateTimeOffset(launched) > end) continue;
-                foreach (string file in Directory.EnumerateFiles(session, "*application_*.log"))
+                foreach (string file in Directory.EnumerateFiles(session, "*.log").Where(path =>
+                    Regex.IsMatch(Path.GetFileName(path), @" (application|backend|errors)_\d+\.log$", RegexOptions.IgnoreCase)))
                 {
+                    if (File.GetLastWriteTimeUtc(file) < start.UtcDateTime) continue;
                     found++;
-                    foreach (string row in File.ReadLines(file))
+                    using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var reader = new StreamReader(stream))
                     {
-                        Match stage = Regex.Match(row, @"^(?<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\|[^|]*\|[^|]*\|application\|(?<phase>MatchingCompleted|LocationLoaded|GameStarting|GameStarted)\b");
-                        DateTimeOffset time;
-                        if (stage.Success && DateTimeOffset.TryParse(stage.Groups["time"].Value, Invariant, DateTimeStyles.AssumeLocal, out time)
-                            && time >= start && time <= end)
-                            timeline.Add(new Evidence { Time = time, Text = "游戏 " + stage.Groups["phase"].Value });
+                        string row;
+                        while ((row = reader.ReadLine()) != null)
+                        {
+                            Match stamp = Regex.Match(row, @"^(?<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\|");
+                            DateTimeOffset time;
+                            if (!stamp.Success || !DateTimeOffset.TryParse(stamp.Groups["time"].Value, Invariant, DateTimeStyles.AssumeLocal, out time)
+                                || time < start || time > end) continue;
+                            Match stage = Regex.Match(row, @"\|application\|(?<phase>MatchingCompleted|LocationLoaded|GameStarting|GameStarted|GameEnded)\b");
+                            if (stage.Success)
+                                timeline.Add(new Evidence { Time = time, Text = "游戏 " + stage.Groups["phase"].Value });
+                            Match connection = Regex.Match(row, @"\b(server connection lost|connection to server lost|disconnect(?:ed)? from (?:the )?server|connection timed out|connection timeout)\b", RegexOptions.IgnoreCase);
+                            if (!connection.Success) continue;
+                            string source = Path.GetFileNameWithoutExtension(file).Split(' ').Last().Split('_')[0];
+                            string summary = "游戏连接错误 [" + source + "] " + connection.Value.ToLowerInvariant();
+                            if (!timeline.Any(entry => entry.Network && entry.Text == summary && Math.Abs((entry.Time - time).TotalSeconds) < 5))
+                                timeline.Add(new Evidence { Time = time, Text = summary, Network = true });
+                        }
                     }
                 }
             }
         }
-        return found == 0 ? "会话窗口内未找到 Steam 版 application 日志" : "已读取 " + found + " 个 application 日志";
+        return found == 0 ? "未找到可能覆盖本次录制的 Steam 游戏日志" : "已检查 " + found + " 个 application/backend/errors 日志，仅使用录制窗口内事件";
     }
 
     private static string ReadCrash(DateTimeOffset start, DateTimeOffset end, List<Evidence> timeline, out bool removed, out bool reason)

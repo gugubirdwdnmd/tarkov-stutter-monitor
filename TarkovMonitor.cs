@@ -151,6 +151,9 @@ sealed class MonitorWindow : Form
     private readonly string reportRoot;
     private readonly Func<int> findGame;
     private readonly string gameName;
+    private int selectedPid;
+    private DateTime selectedStart;
+    private string activeProgram;
     private readonly Func<string, TextWriter> openFrameWriter;
     private readonly Task startupCleanup;
     private readonly Button start = Style.Button("开始录制", 108, true);
@@ -196,7 +199,7 @@ sealed class MonitorWindow : Form
         this.openFrameWriter = openFrameWriter;
         this.startupCleanup = startupCleanup;
         admin = testMode || IsAdmin();
-        Text = "塔科夫卡顿记录器 1.2";
+        Text = "程序性能诊断台";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         ClientSize = new Size(945, 712);
         MinimumSize = new Size(790, 600);
@@ -226,7 +229,9 @@ sealed class MonitorWindow : Form
             graphMode.Text = hardware.TemperatureMode ? "查看负载曲线" : "查看温度曲线";
             hardware.Invalidate();
         };
-        buttons.Controls.AddRange(new Control[] { start, mark, export, folder, elevate, graphMode });
+        var select = Style.Button("选择程序", 94);
+        select.Click += (sender, args) => SelectProgram();
+        buttons.Controls.AddRange(new Control[] { start, select, mark, export, folder, elevate, graphMode });
         layout.Controls.Add(buttons, 0, 1);
         var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = new Padding(0) };
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -303,9 +308,9 @@ sealed class MonitorWindow : Form
         layout.Controls.Add(footerRow, 0, 7);
 
         start.Click += (sender, args) => {
-            int pid = findGame();
+            int pid = CurrentPid();
             if (recording == null) Start(pid);
-            else { watch.StopByUser(pid); Stop(); }
+            else { if (selectedPid == 0) watch.StopByUser(pid); Stop(); }
         };
         mark.Click += (sender, args) => Mark();
         export.Click += (sender, args) => Export();
@@ -323,6 +328,7 @@ sealed class MonitorWindow : Form
         state.Text = admin ? "自动录制待命 · 等待塔科夫主程序" : "点「管理员模式」，启用自动录制与逐帧采集";
         footer.Text = "退游戏后自动保存报告 ZIP。";
         activity.Text = "录制时显示 CPU 与 I/O 最活跃进程。";
+        activity.ForeColor = Style.Light;
 
         Load += (sender, args) => {
             Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
@@ -355,12 +361,75 @@ sealed class MonitorWindow : Form
         }
     }
 
-    private void Start(int pid)
+    private void SelectProgram()
+    {
+        if (recording != null || saving || exportTask != null)
+        {
+            MessageBox.Show(this, "请先停止当前录制并等待报告保存。");
+            return;
+        }
+        using (var dialog = new Form { Text = "选择正在运行的程序", ClientSize = new Size(480, 420),
+            StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false })
+        {
+            var list = new ListBox { Dock = DockStyle.Fill, Font = Font };
+            var entries = new SortedDictionary<string, Tuple<int, string, DateTime>>();
+            int ownPid;
+            using (Process current = Process.GetCurrentProcess()) ownPid = current.Id;
+            foreach (Process process in Process.GetProcesses())
+            using (process)
+            {
+                try
+                {
+                    if (process.Id == ownPid || process.Id == 0) continue;
+                    string name = process.ProcessName;
+                    entries[name + ".exe   ·   PID " + process.Id] = Tuple.Create(process.Id, name, process.StartTime);
+                }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
+            }
+            list.Items.AddRange(entries.Keys.ToArray());
+            var begin = Style.Button("开始录制", 110, true);
+            begin.Dock = DockStyle.Bottom;
+            begin.Enabled = false;
+            begin.DialogResult = DialogResult.OK;
+            list.SelectedIndexChanged += (sender, args) => begin.Enabled = list.SelectedIndex >= 0;
+            dialog.Controls.Add(list);
+            dialog.Controls.Add(begin);
+            dialog.AcceptButton = begin;
+            timer.Stop();
+            DialogResult choice;
+            try { choice = dialog.ShowDialog(this); }
+            finally { timer.Start(); }
+            if (choice != DialogResult.OK || list.SelectedItem == null) return;
+            var entry = entries[(string)list.SelectedItem];
+            selectedPid = entry.Item1;
+            selectedStart = entry.Item3;
+            if (CurrentPid() == 0) { selectedPid = 0; MessageBox.Show(this, "该程序已退出，请重新选择。"); return; }
+            Start(selectedPid, entry.Item2);
+            if (recording == null) selectedPid = 0;
+        }
+    }
+
+    private int CurrentPid()
+    {
+        if (selectedPid == 0) return findGame();
+        try
+        {
+            using (Process process = Process.GetProcessById(selectedPid))
+                return process.StartTime == selectedStart ? selectedPid : 0;
+        }
+        catch (ArgumentException) { return 0; }
+        catch (InvalidOperationException) { return 0; }
+        catch (Win32Exception) { return 0; }
+    }
+
+    private void Start(int pid, string selectedName = null)
     {
         if (saving || exportTask != null || recording != null) return;
         try
         {
-            recording = new RecordingWorker(reportRoot, gameName, pid, openFrameWriter, startupCleanup);
+            activeProgram = (selectedName ?? gameName) + ".exe";
+            recording = new RecordingWorker(reportRoot, selectedName ?? gameName, pid, openFrameWriter, startupCleanup);
             watch.Begin(pid);
             visibleAutoMarks = visibleManualMarks = visibleSamples = 0;
             foreach (var chart in new[] { frames, hardware }) { chart.Values.Clear(); chart.Markers.Clear(); }
@@ -368,7 +437,7 @@ sealed class MonitorWindow : Form
             start.Text = "停止录制";
             mark.Enabled = true;
             elevate.Enabled = export.Enabled = false;
-            state.Text = "正在启动采集…";
+            state.Text = "正在启动采集 · " + (selectedName ?? gameName) + ".exe";
         }
         catch (Exception error) { watch.StopByUser(pid); ShowProblem(error); }
     }
@@ -378,9 +447,10 @@ sealed class MonitorWindow : Form
         if (saving || exportTask != null) return;
         // Keep the once-per-tick PID lookup with GameWatch on the UI thread, including idle auto-start.
         // The recording worker receives only the selected PID and owns the hardware and disk work.
-        int pid = findGame();
+        int pid = CurrentPid();
         if (recording == null)
         {
+            if (selectedPid != 0) { selectedPid = 0; pid = findGame(); }
             if (admin && watch.ShouldStart(pid)) Start(pid);
             else if (admin && pid == 0) state.Text = "自动录制待命 · 等待塔科夫主程序";
             return;
@@ -393,7 +463,7 @@ sealed class MonitorWindow : Form
         }
         if (watch.HasEnded(pid))
         {
-            closeWhenSaved = closeAfterGame.Checked && pid == 0;
+            closeWhenSaved = selectedPid == 0 && closeAfterGame.Checked && pid == 0;
             Stop();
             return;
         }
@@ -421,9 +491,11 @@ sealed class MonitorWindow : Form
             Render(snapshot.Sample);
             visibleSamples = snapshot.Samples;
         }
-        state.Text = snapshot.Elapsed.ToString(@"hh\:mm\:ss") + "     " + snapshot.FrameStatus;
+        state.Text = activeProgram + " · " + snapshot.Elapsed.ToString(@"hh\:mm\:ss") + " · " + snapshot.FrameStatus;
         gpuState.Text = snapshot.GpuStatus;
-        activity.Text = snapshot.ProcessStatus;
+        bool warning = !string.IsNullOrEmpty(snapshot.AlertStatus);
+        activity.ForeColor = warning ? Style.Amber : Style.Light;
+        activity.Text = warning ? "预警 · " + snapshot.AlertStatus : snapshot.ProcessStatus;
         footer.Text = "手动标记 " + snapshot.Marks + "  ·  自动长帧 " + snapshot.AutomaticMarks + "     ·     " +
             (hotkey ? "游戏里按 Ctrl + Alt + F9" : "快捷键不可用，可在窗口点「标记卡顿」");
     }
@@ -669,6 +741,21 @@ sealed class MonitorWindow : Form
 
     public static void Test(string folder)
     {
+        var alerts = new HardwareAlerts();
+        var hot = new Sample { Time = DateTimeOffset.Now, CpuTemp = 96, Gpu = 100 };
+        alerts.Update(hot);
+        alerts.Update(hot);
+        if (alerts.Active.Length != 0) throw new InvalidOperationException("Premature hardware alert");
+        alerts.Update(hot);
+        alerts.Update(hot);
+        if (alerts.Active != "CPU 高温（≥95°C）" || !alerts.Report.Contains("  1 次"))
+            throw new InvalidOperationException("Hardware alert trigger, deduplication or GPU load classification failed");
+        var clear = new Sample();
+        alerts.Update(clear);
+        alerts.Update(clear);
+        if (alerts.Active.Length == 0) throw new InvalidOperationException("Premature hardware alert clear");
+        alerts.Update(clear);
+        if (alerts.Active.Length != 0) throw new InvalidOperationException("Hardware alert did not clear");
         Directory.CreateDirectory(folder);
         string sizeRoot = Path.Combine(folder, "report-size");
         if (ReportDirectoryBytes(sizeRoot) != 0) throw new InvalidOperationException("Missing report directory is not zero");
@@ -753,14 +840,15 @@ sealed class MonitorWindow : Form
         Sample live = null;
         string reportFolder;
         string frameState;
-        using (var capture = new Session(folder))
+        using (var process = Process.GetCurrentProcess())
+        using (var capture = new Session(folder, process.ProcessName))
         {
-            capture.Tick();
+            capture.Tick(process.Id);
             capture.Mark(Stopwatch.GetTimestamp());
             for (int i = 0; i < 4; i++)
             {
                 System.Threading.Thread.Sleep(1000);
-                live = capture.Tick();
+                live = capture.Tick(process.Id);
             }
             if (!live.Cpu.HasValue || !live.Core.HasValue || !live.TotalRam.HasValue || !live.Read.HasValue)
                 throw new InvalidOperationException("Windows telemetry is missing");
@@ -775,6 +863,13 @@ sealed class MonitorWindow : Form
                 || archive.GetEntry("markers.csv") == null || archive.GetEntry("frames.csv") == null
                 || archive.GetEntry("stutter_windows.csv") == null || archive.GetEntry("process_samples.csv") == null)
                 throw new InvalidOperationException("Report packaging failed");
+            using (var reader = new StreamReader(archive.GetEntry(TarkovDiagnostics.FileName).Open()))
+            {
+                string generic = reader.ReadToEnd();
+                if (!generic.Contains("程序性能诊断 · TarkovMonitor.exe") || !generic.Contains("当前目标没有专用解析器")
+                    || generic.Contains("Unity 崩溃文件"))
+                    throw new InvalidOperationException("Generic target did not produce an app-specific report");
+            }
         }
         string reportContents = File.ReadAllText(Path.Combine(reportFolder, "report.txt"));
         if (!reportContents.Contains("进程采样已筛选 · 规则 v1"))
@@ -870,7 +965,7 @@ sealed class MonitorWindow : Form
             if (!window.IsDisposed || Directory.GetFiles(automationFolder, "*.zip").Length != 1)
                 throw new InvalidOperationException("Game exit did not save a ZIP and close recorder");
         }
-        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
+        File.WriteAllText(Path.Combine(folder, "result.txt"), "PASS\nNon-Tarkov process session and archived diagnosis: PASS\nHardware alert trigger, deduplication and recovery: PASS\nAsync export, shutdown wait, NVIDIA retry policy: PASS"
             + "\nFrame enqueue during blocked flush, queue limit, stop drain, force-killed Job Object owner: PASS"
             + "\nImmutable UI sample, worker snapshot and marker publication: PASS"
             + "\nSlow frame writer: UI posted message handled in " + Sample.N(uiResponseMs) + " ms while flush blocked"

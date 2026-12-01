@@ -5,6 +5,69 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
+sealed class HardwareAlerts
+{
+    private sealed class Rule
+    {
+        public readonly string Name;
+        public readonly Func<Sample, bool> Matches;
+        public int Hits, Misses;
+        public bool Active;
+        public Rule(string name, Func<Sample, bool> matches) { Name = name; Matches = matches; }
+    }
+
+    private readonly Rule[] rules = {
+        new Rule("CPU 高温（≥95°C）", s => s.CpuTemp >= 95),
+        new Rule("GPU 高温（≥85°C 或热限频）", s => s.GpuTemp >= 85 || s.GpuThermalCap == true),
+        new Rule("整机 CPU 满载（≥95%）", s => s.Cpu >= 95),
+        new Rule("显存紧张（≥95%）", s => s.TotalVram > 0 && s.Vram >= s.TotalVram * 0.95),
+        new Rule("内存紧张并频繁读页", s => s.FreeRam < 1024 && s.PagesIn >= 1000),
+        new Rule("磁盘高占用且高延迟", s => s.Disk >= 90 && s.DiskMs >= 20)
+    };
+    private readonly Queue<string> history = new Queue<string>();
+    private int count;
+    private double? last;
+    public string Active { get; private set; }
+
+    public string Report
+    {
+        get
+        {
+            return "硬件预警  " + count + " 次（连续 3 个采样触发，连续 3 个未命中解除；最多保留最近 100 条）"
+                + (history.Count == 0 ? "" : Environment.NewLine + string.Join(Environment.NewLine, history));
+        }
+    }
+
+    public void Update(Sample sample)
+    {
+        var active = new List<string>();
+        bool gap = last.HasValue && sample.Seconds - last.Value > 2;
+        last = sample.Seconds;
+        foreach (Rule rule in rules)
+        {
+            if (gap) rule.Hits = rule.Misses = 0;
+            if (rule.Matches(sample))
+            {
+                rule.Misses = 0;
+                if (!rule.Active && ++rule.Hits == 3)
+                {
+                    rule.Active = true;
+                    count++;
+                    if (history.Count == 100) history.Dequeue();
+                    history.Enqueue(sample.Time.ToString("o") + "  " + rule.Name);
+                }
+            }
+            else
+            {
+                rule.Hits = 0;
+                if (rule.Active && ++rule.Misses == 3) rule.Active = false;
+            }
+            if (rule.Active) active.Add(rule.Name);
+        }
+        Active = string.Join(" · ", active);
+    }
+}
+
 sealed class DisplaySample
 {
     public readonly double Seconds;
@@ -33,7 +96,7 @@ sealed class RecordingSnapshot
     public readonly int AutomaticMarks, Marks, Samples;
     public readonly double? LatestAutomaticMark, LatestManualMark;
     public readonly TimeSpan Elapsed;
-    public readonly string FrameStatus, GpuStatus, ProcessStatus;
+    public readonly string FrameStatus, GpuStatus, ProcessStatus, AlertStatus;
 
     public RecordingSnapshot(Session session, DisplaySample sample, int gamePid, double? latestManualMark)
     {
@@ -42,6 +105,7 @@ sealed class RecordingSnapshot
         Marks = session.Marks; LatestManualMark = latestManualMark; Samples = session.Samples;
         Elapsed = session.Elapsed;
         FrameStatus = session.FrameStatus(gamePid); GpuStatus = session.GpuStatus; ProcessStatus = session.ProcessStatus;
+        AlertStatus = session.Alerts.Active;
     }
 }
 
