@@ -299,7 +299,8 @@ sealed class MonitorWindow : Form
             try
             {
                 await Task.Run(() => TarkovDiagnostics.Write(source, output));
-                if (!IsDisposed) Process.Start(new ProcessStartInfo(output) { UseShellExecute = true });
+                if (!IsDisposed)
+                    using (var dashboard = new DiagnosisWindow(output)) dashboard.ShowDialog(this);
             }
             catch (Exception error) { if (!IsDisposed) ShowProblem(error); }
             finally { if (!IsDisposed) diagnostics.Enabled = true; }
@@ -761,6 +762,16 @@ sealed class MonitorWindow : Form
 
     public static void Test(string folder)
     {
+        var visualEvents = DiagnosisWindow.ReadEvents(new[] {
+            "会话 2026-12-01T23:59:55+08:00 至 2026-12-02T00:01:00+08:00",
+            "  00:00:07.000 · 连续三次采样均比前五次中位数低至少 30%（190 FPS → 101 FPS）",
+            "长帧 12-01 23:59:59.000 → 12-02 00:00:01.090  2090.3 ms",
+            "  可用内存 1934.9 MiB",
+            "12-02 00:00:13.000 +08:00  游戏连接错误 [application] connection timed out"
+        });
+        if (visualEvents.Length != 3 || visualEvents[0].Category != "瞬时卡顿" || !visualEvents[0].Details.Contains("1934.9")
+            || visualEvents[1].Time.Day != 2 || visualEvents[2].Category != "掉线")
+            throw new InvalidOperationException("Visual report timeline parsing failed");
         var alerts = new HardwareAlerts();
         var hot = new Sample { Time = DateTimeOffset.Now, CpuTemp = 96, Gpu = 100 };
         alerts.Update(hot);
