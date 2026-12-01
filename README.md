@@ -25,8 +25,8 @@
 ## 下载与使用
 
 1. 从 [Releases](https://github.com/gugubirdwdnmd/tarkov-stutter-monitor/releases/latest) 下载 Windows x64 ZIP，完整解压后运行 `TarkovMonitor.exe`。保持包内的 PresentMon 与主程序同目录，点「管理员模式」启用逐帧采集。
-2. 点击「选择程序」并开始录制。已发布的 1.4 在管理员模式会自动识别塔科夫。遇到明显卡顿，可按 `Ctrl+Alt+F9` 标记。
-3. 目标退出或手动停止后，点「查看诊断」看结论和时间轴，或导出 ZIP。原始记录默认保存到 `%LOCALAPPDATA%\TarkovMonitor\Reports`。
+2. 点击「选择程序」并开始录制。开发版默认按窗口标题列出应用，可展开后台进程，塔科夫自动录制由你勾选开启。已发布的 1.4 在管理员模式会自动识别塔科夫。遇到明显卡顿，可按 `Ctrl+Alt+F9` 标记。
+3. 目标退出或手动停止后，点「上次报告」（1.4 中叫「查看诊断」）看最近结束的录制及时间轴，或导出 ZIP。原始记录默认保存到 `%LOCALAPPDATA%\TarkovMonitor\Reports`。
 
 没有管理员权限时，可先检查可用的资源采样和 Windows 报错。没有 NVIDIA 显卡或未读到传感器时，对应数据会留空。报告会包含进程名和硬件指标，分享前请先查看内容。工具在本地录制并保存，不会自动上传报告。
 

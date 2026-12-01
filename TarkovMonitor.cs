@@ -152,6 +152,7 @@ sealed class MonitorWindow : Form
     private readonly Func<int> findGame;
     private readonly string gameName;
     private int selectedPid;
+    private readonly CheckBox autoTarkov = new CheckBox { Text = "自动录制塔科夫", Dock = DockStyle.Fill };
     private DateTime selectedStart;
     private string activeProgram;
     private readonly Func<string, TextWriter> openFrameWriter;
@@ -233,10 +234,11 @@ sealed class MonitorWindow : Form
         select.Click += (sender, args) => SelectProgram();
         buttons.Controls.AddRange(new Control[] { start, select, mark, export, folder, elevate, graphMode });
         layout.Controls.Add(buttons, 0, 1);
-        var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = new Padding(0) };
+        var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Margin = new Padding(0) };
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 144));
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
         state.AutoSize = false;
         state.AutoEllipsis = true;
         state.Dock = DockStyle.Fill;
@@ -245,6 +247,7 @@ sealed class MonitorWindow : Form
         statusRow.Controls.Add(state, 0, 0);
         statusRow.Controls.Add(gpuState, 1, 0);
         statusRow.Controls.Add(closeAfterGame, 2, 0);
+        statusRow.Controls.Add(autoTarkov, 3, 0);
         layout.Controls.Add(statusRow, 0, 2);
 
         const int columns = 5;
@@ -288,7 +291,7 @@ sealed class MonitorWindow : Form
         reportSize.Anchor = AnchorStyles.Right;
         footerRow.Controls.Add(footer, 0, 0);
         footerRow.Controls.Add(reportSize, 1, 0);
-        var diagnostics = Style.Button("查看诊断", 88);
+        var diagnostics = Style.Button("上次报告", 88);
         diagnostics.Dock = DockStyle.Fill;
         diagnostics.Margin = new Padding(4, 0, 0, 0);
         diagnostics.Click += async (sender, args) => {
@@ -310,7 +313,11 @@ sealed class MonitorWindow : Form
 
         start.Click += (sender, args) => {
             int pid = CurrentPid();
-            if (recording == null) Start(pid);
+            if (recording == null)
+            {
+                if (pid > 0) Start(pid);
+                else SelectProgram();
+            }
             else { if (selectedPid == 0) watch.StopByUser(pid); Stop(); }
         };
         mark.Click += (sender, args) => Mark();
@@ -326,7 +333,7 @@ sealed class MonitorWindow : Form
         latest = Directory.Exists(reportRoot) ? Directory.GetDirectories(reportRoot).OrderByDescending(path => path).FirstOrDefault() : null;
         export.Enabled = latest != null;
         elevate.Enabled = !admin;
-        state.Text = admin ? "自动录制待命 · 等待塔科夫主程序" : "点「管理员模式」，启用自动录制与逐帧采集";
+        state.Text = "待命 · 点击「选择程序」";
         footer.Text = "退游戏后自动保存报告 ZIP。";
         activity.Text = "录制时显示 CPU 与 I/O 最活跃进程。";
         activity.ForeColor = Style.Light;
@@ -369,11 +376,12 @@ sealed class MonitorWindow : Form
             MessageBox.Show(this, "请先停止当前录制并等待报告保存。");
             return;
         }
-        using (var dialog = new Form { Text = "选择正在运行的程序", ClientSize = new Size(480, 420),
+        using (var dialog = new Form { Text = "选择正在运行的程序", ClientSize = new Size(640, 420),
             StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false })
         {
-            var list = new ListBox { Dock = DockStyle.Fill, Font = Font };
+            var list = new ListBox { Dock = DockStyle.Fill, Font = Font, HorizontalScrollbar = true };
             var entries = new SortedDictionary<string, Tuple<int, string, DateTime>>();
+            var background = new SortedDictionary<string, Tuple<int, string, DateTime>>();
             int ownPid;
             using (Process current = Process.GetCurrentProcess()) ownPid = current.Id;
             foreach (Process process in Process.GetProcesses())
@@ -383,18 +391,32 @@ sealed class MonitorWindow : Form
                 {
                     if (process.Id == ownPid || process.Id == 0) continue;
                     string name = process.ProcessName;
-                    entries[name + ".exe   ·   PID " + process.Id] = Tuple.Create(process.Id, name, process.StartTime);
+                    string title = process.MainWindowTitle;
+                    var candidate = Tuple.Create(process.Id, name, process.StartTime);
+                    if (string.Equals(name, Session.Game, StringComparison.OrdinalIgnoreCase))
+                        entries["【游戏本体】逃离塔科夫 — " + name + ".exe · PID " + process.Id] = candidate;
+                    else if (process.MainWindowHandle != IntPtr.Zero && !string.IsNullOrWhiteSpace(title))
+                        entries[title + " — " + name + ".exe · PID " + process.Id] = candidate;
+                    else
+                        background[name + ".exe · PID " + process.Id] = candidate;
                 }
                 catch (InvalidOperationException) { }
                 catch (Win32Exception) { }
             }
             list.Items.AddRange(entries.Keys.ToArray());
+            var showBackground = new CheckBox { Text = "显示后台进程", Dock = DockStyle.Bottom, Height = 30 };
+            showBackground.CheckedChanged += (sender, args) => {
+                list.Items.Clear();
+                list.Items.AddRange(entries.Keys.ToArray());
+                if (showBackground.Checked) list.Items.AddRange(background.Keys.ToArray());
+            };
             var begin = Style.Button("开始录制", 110, true);
             begin.Dock = DockStyle.Bottom;
             begin.Enabled = false;
             begin.DialogResult = DialogResult.OK;
             list.SelectedIndexChanged += (sender, args) => begin.Enabled = list.SelectedIndex >= 0;
             dialog.Controls.Add(list);
+            dialog.Controls.Add(showBackground);
             dialog.Controls.Add(begin);
             dialog.AcceptButton = begin;
             timer.Stop();
@@ -402,7 +424,9 @@ sealed class MonitorWindow : Form
             try { choice = dialog.ShowDialog(this); }
             finally { timer.Start(); }
             if (choice != DialogResult.OK || list.SelectedItem == null) return;
-            var entry = entries[(string)list.SelectedItem];
+            string key = (string)list.SelectedItem;
+            Tuple<int, string, DateTime> entry;
+            if (!entries.TryGetValue(key, out entry)) entry = background[key];
             selectedPid = entry.Item1;
             selectedStart = entry.Item3;
             if (CurrentPid() == 0) { selectedPid = 0; MessageBox.Show(this, "该程序已退出，请重新选择。"); return; }
@@ -452,8 +476,11 @@ sealed class MonitorWindow : Form
         if (recording == null)
         {
             if (selectedPid != 0) { selectedPid = 0; pid = findGame(); }
-            if (admin && watch.ShouldStart(pid)) Start(pid);
-            else if (admin && pid == 0) state.Text = "自动录制待命 · 等待塔科夫主程序";
+            bool shouldStart = watch.ShouldStart(pid);
+            if (autoTarkov.Checked && admin && shouldStart) Start(pid);
+            else state.Text = autoTarkov.Checked
+                ? (admin ? "塔科夫自动录制待命" : "自动录制需要管理员模式")
+                : "待命 · 点击「选择程序」";
             return;
         }
         if (recording.Completion.IsCompleted)
@@ -977,6 +1004,9 @@ sealed class MonitorWindow : Form
             window.Tick();
             if (window.recording != null) throw new InvalidOperationException("Started without the game");
             probe = 42;
+            window.Tick();
+            if (window.recording != null) throw new InvalidOperationException("Automatic recording must be opt-in");
+            window.autoTarkov.Checked = true;
             window.Tick();
             if (window.recording == null) throw new InvalidOperationException("Automatic recording did not start");
             window.Mark();
